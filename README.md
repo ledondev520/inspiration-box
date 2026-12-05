@@ -1,54 +1,88 @@
-# 灵感盒 (Inspiration Box)
+# 灵感盒 · Inspiration Box
 
-24/7 云端自动化知识选题、深度改写、杂志封面、播客/视频生产与极简亮色阅读站。
+[![CI](https://img.shields.io/github/actions/workflow/status/ledondev520/inspiration-box/ci.yml?branch=main&style=flat-square&label=CI&color=1f4a2c)](https://github.com/ledondev520/inspiration-box/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-MIT-1f4a2c?style=flat-square)](./LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-2f3e34?style=flat-square)](https://www.python.org/)
+[![Frontend](https://img.shields.io/badge/Frontend-Zero--Build-2f3e34?style=flat-square)](#目录结构)
+[![Cloud](https://img.shields.io/badge/GCP-Vertex%20AI%20%2B%20Colab%20GPU-1f4a2c?style=flat-square)](#如何把-gcp-费用与-colab-算力权益跑起来)
+[![Frame Studio](https://img.shields.io/badge/Sister-飞幕%20Frame%20Studio-556b5d?style=flat-square)](https://github.com/ledondev520/frame-studio)
 
-灵感盒是一套围绕 **Google Cloud Platform (GCP) 与 Google AI Ultra 订阅权益** 打造的个人/小团队补充信息站与知识资产工厂：它自动从 `aihot.news`、科技社区与一手信源抓热点，结合你的「划掉 / 收藏」反馈持续学习品味，再用 **Vertex AI** 深度撰稿与生成 16:9 杂志级封面，叠加 **NotebookLM Ultra / Cloud Run** 音频与视频管线，最终发布到极简零构建的移动端优先网页，并双向同步到 Google Drive 与 Obsidian。
+24/7 云端自动化知识选题、深度撰稿、杂志封面、Colab 无头 GPU 实验室与极简亮色阅读站。
 
-姊妹开源项目：**[飞幕 (Frame Studio)](https://github.com/ledondev520/frame-studio)** —— 商业创意发散与 AI 视频/图像生成一体化工作台（可作为灵感盒的可选短片与视觉回退池）。
+灵感盒把 **GCP Vertex AI 抵扣金、Google Colab GPU 算力、NotebookLM Ultra 与 Google Drive** 串成一条零本机压力的全自动内容管线：自动从 `aihot.news` 与一手科技信源抓取热点，结合你的「划掉 / 收藏」行为迭代品味画像，用 Vertex AI 深度成稿并绘制 16:9 杂志封面，用 Colab L4/A100 GPU 构建多模态知识星图与音视频压测，最终以零构建亮色移动端网页呈现，并双向同步至 Obsidian。
 
----
-
-## 核心特性
-
-- **多源热点雷达 + 今日热点面板 (`pipeline/fresh_radar.py`)**：自动抓取 `aihot.news`、科技社区与一手研究动态，网页端支持直接浏览、勾选和按兴趣筛选。
-- **自学习品味画像 (`pipeline/taste_profile.py` + `pipeline/purge_dismissed.py`)**：在网页上「划掉」不感兴趣的条目后，经过 10 分钟误触撤销缓冲期自动全链路清理（站点、清单、Drive、Obsidian），并永久沉淀为负向过滤词与正向加权，越用越懂你。
-- **Vertex AI 编辑部写稿引擎 (`pipeline/vertex_writer.py`)**：直连 Google Vertex AI `gemini-4-neon`（Medium thinking），支持双项目池故障转移与自动重试，输出「直觉问题标题 + 核心判断 + 拆解 + 落地动作 + 专属 16:9 英文封面提示词」。
-- **Vertex AI 杂志封面直连 API (`pipeline/flow_studio.py`)**：直连 Vertex AI `gemini-nano-banana-2.1`（16:9 / 1K）约 16 秒出图，自带双项目池故障转移，并支持与飞幕（Frame Studio）双向兜底。
-- **零构建极简亮色前端 (`web/web/`)**：纯原生 HTML / CSS / JS，无 npm / Webpack 打包，白天亮色、390px 手机端优先，内置口令门禁、私人播客 RSS、单期分享卡片、知识星图、全文检索与 AI 伴读。
-- **云端到本机 Obsidian 闭环 (`pipeline/publish_box.py` + `pipeline/sync_obsidian_from_drive.sh`)**：云端生成即自动归档至 Google Drive（`rclone`）并增量同步至本机 Obsidian 知识库。
+姊妹开源项目：**[飞幕 (Frame Studio)](https://github.com/ledondev520/frame-studio)** —— 商业创意发散与 AI 视频 / 图像生成一体化工作台（共享 Flow 轻缓限频池与 Colab A100/H100 视频管线）。
 
 ---
 
-## GCP / Google AI Ultra 权益实战架构与成本玩法
+## 一条命令直接拉起
 
-灵感盒的核心设计理念是：**重算力与大模型调用全部上云，充分利用 Google AI Ultra 与 GCP 开发者权益，避免本机硬跑。**
+本地体验仅需 **Python 3.11+**（零第三方依赖、无需 npm 构建），首次运行自动初始化示例内容与口令：
+
+```bash
+git clone https://github.com/ledondev520/inspiration-box.git
+cd inspiration-box
+chmod +x start.sh
+./start.sh
+```
+
+启动后浏览器打开 `http://127.0.0.1:8780`，输入默认口令 `demo1234`（可通过 `BOX_PASSCODE=你的口令 BOX_PORT=8780 ./start.sh` 覆盖）即可直接浏览完整工作台与示例期次。
+
+---
+
+## 全链路架构（GCP Vertex AI + Colab GPU + 飞幕联动）
 
 ```mermaid
 flowchart LR
   A["多源热点雷达\n(aihot.news / 科技信源)"] --> B["品味画像过滤\n(taste_profile.py)"]
-  B --> C["Vertex AI 写稿\n(gemini-4-neon 双项目池)"]
+  B --> C["Vertex AI 深度撰稿\n(gemini-4-neon 双项目池)"]
   C --> D["Vertex AI 杂志封面\n(gemini-nano-banana-2.1)"]
-  C --> E["NotebookLM Ultra / Cloud Run\n(播客音频 / 概览视频)"]
-  D --> F["发布器 (publish_box.py)\nWebP 优化 + manifest.json"]
-  E --> F
-  F --> G["灵感盒 Web 站\n(纯 Python HTTP + 零构建前端)"]
-  F --> H["Google Drive (rclone)\n<-> Obsidian 知识库"]
-  G -- "划掉条目反馈" --> I["purge_dismissed.py\n自动清理 + 更新品味画像"]
-  I --> B
+  C --> E["NotebookLM Ultra\n(深度播客 / 概览视频)"]
+  F["Google Colab 无头 GPU\n(L4 / A100 实验室)"] --> G["知识星图 / VLM 质检\n开源 TTS / 音频母带 / 视频压测"]
+  D --> H["发布器 (publish_box.py)\nWebP 优化 + manifest.json"]
+  E --> H
+  G --> H
+  H --> I["灵感盒 Web 站\n(纯 Python HTTP + 零构建亮色前端)"]
+  H --> J["Google Drive (rclone)\n<-> 本机 Obsidian 知识库"]
+  I -- "划掉条目负反馈" --> K["purge_dismissed.py\n自动清理 + 更新品味画像"]
+  K --> B
 ```
 
-### 如何用好 GCP / Google AI Ultra 权益（实测参考）
+---
 
-1. **Google AI Ultra 自带的 `$100 / 月` GCP Developer Cloud Credit**
-   - 在 GCP Console 开通 Vertex AI API，创建 API Key（或配置多项目池 `vertex-pool.json` 做主备 429 自动切换）。
-   - **参考实测单价**（基于生产环境 `vertex_writer_usage.jsonl` 与 `vertex_image_usage.jsonl` 历史实跑统计，实际价格以 Google Cloud 官方实时价目表为准）：
-     - `Vertex AI · gemini-4-neon`（Medium thinking 深度成稿）：均价约 **`$0.169 / 期`**
-     - `Vertex AI · gemini-nano-banana-2.1`（16:9 1K 杂志封面）：约 **`$0.0666 / 张`**
-   - 按每 3 小时 1 期（约 240 期/月）估算：写稿约 `$37–40 / 月` + 封面约 `$16 / 月` ≈ **`$53–56 / 月`**，可完整落在 `$100 / 月` 开发者抵扣金范围内。
-2. **双项目 Vertex AI 故障转移池 (`deploy/vertex-pool.json.example`)**
-   - 单个 GCP 项目在集中批量改写时偶发 HTTP 429；通过 `vertex-pool.json` 配置 2 个 GCP 项目（或主项目 + ADC 兜底），遇到 429/5xx 自动切换下一个项目并指数退避，实现批处理零中断。
-3. **重媒体任务交给 NotebookLM Ultra / Colab GPU / Cloud Run**
-   - 深度播客音频、视频概览由 `pipeline/nlm_all_in.py` 调度 NotebookLM Ultra 生成；需要额外视觉短片时可选对接开源姊妹项目 [飞幕 (Frame Studio)](https://github.com/ledondev520/frame-studio)（含单账号轻缓限频与冷却自动切 API 溢出）。
+## 如何把 GCP 费用与 Colab 算力权益跑起来
+
+核心原则：**廉价 1C2G VPS 只做轻量编排与网页托管，所有大模型推理、生图、向量化、音视频渲染全部交给 GCP 抵扣金与 Colab GPU。**
+
+| 权益 / 资源 | 对应模块 | 用法与作用 | 实测参考费用 / 消耗 |
+| :--- | :--- | :--- | :--- |
+| **GCP Developer Cloud Credit**（Google AI Ultra 含 `$100 / 月`） | `pipeline/vertex_writer.py`、`pipeline/flow_studio.py` | 直连 Vertex AI `gemini-4-neon` 写稿 + `gemini-nano-banana-2.1` 16:9 杂志封面；通过 `vertex-pool.json` 配置双项目自动切换，避免单项目 429 中断 | 写稿均价约 **`$0.169 / 期`**；1K 封面约 **`$0.0666 / 张`**；按 240 期/月估算合计约 **`$53–56 / 月`**，完整落在 `$100 / 月` 抵扣金内 |
+| **Google Colab Pro+ / AI Ultra Compute Units**（L4 / A100 无头 GPU） | `colab/` 全套 10 个脚本 + `web/private/gpu-lab.html` | 按需拉起无头 Colab GPU：跑 `BAAI/bge-m3 + Qwen2.5-VL-7B` 构建多模态知识星图、VLM 封面/成片自动质检、开源 TTS/音频母带、图生视频与实测实验室压测 | 仅在批处理任务运行时按分钟计 Compute Units，跑完立即释放，零闲置扣费 |
+| **NotebookLM Ultra** | `pipeline/nlm_all_in.py` | 自动创建笔记本并生成长音频播客、视频概览、信息图与幻灯片 | 走订阅内权益，无额外按量费用 |
+| **Google Drive (`rclone`)** | `pipeline/publish_box.py`、`pipeline/sync_obsidian_from_drive.sh` | 云端成品与原图自动归档到 Drive，本机定时增量拉取到 Obsidian，划掉条目同步双向清除 | 走 Google One / Ultra 附带大空间 |
+| **飞幕共享 Flow 池（可选）** | `pipeline/feimu_flow.py`、`pipeline/flow_studio.py` | 与姊妹项目 [飞幕 (Frame Studio)](https://github.com/ledondev520/frame-studio) 联动，作为封面与短片的双向自动兜底通道 | 内置单账号 `8 次/小时` 轻缓限频，冷却期自动回退 Vertex AI |
+
+> 注：上述单价基于生产环境账单日志的历史实测均值，仅供成本估算参考，实际计费请以 Google Cloud 与 Colab 官方实时定价为准。
+
+### 3 步接通你自己的 GCP + Colab 云端管线
+
+1. **开通 Vertex AI 并配置双项目容灾池**
+   - 在 GCP Console 启用 `Vertex AI API`，创建 API Key（若有备用项目可一并填入实现 429 自动故障转移）。
+   - 复制配置模板并填入你自己的项目 ID 与密钥（`chmod 600`，严禁提交进 Git）：
+     ```bash
+     cp deploy/env.example /etc/ultra-runner/env
+     cp deploy/vertex-pool.json.example /etc/h3-studio/vertex-pool.json
+     ```
+2. **验证 Vertex AI 撰稿与杂志封面直连**
+   ```bash
+   set -a && source /etc/ultra-runner/env && set +a
+   python3 pipeline/fresh_radar.py
+   python3 pipeline/flow_studio.py --run 1 --skip-video --publish
+   ```
+3. **接入 Google Colab GPU 实验室（`colab/`）**
+   - `colab/colab_obsidian_starmap.py`：在 Colab L4/A100 上生成全库多模态语义向量与聚类，输出 `starmap_data.json` 供网页端 `starmap.html` 交互探索。
+   - `colab/colab_gpu_factory.py` + `colab/colab_oss_lab.py`：一键批量执行开源 TTS（`colab_oss_tts.py`）、音频母带（`colab_oss_audio_master.py`）、开源图生视频（`colab_oss_i2v.py` / `colab_oss_video.py`）与 VLM 质检（`colab_vlm_judge.py`），并将横向实测结果发布到 `gpu-lab.html`。
+   - `colab/colab_external_ingest.py` + `colab/colab_multimodal_vault.py`：在 Colab GPU 上批量解析 PDF / PPT / 视频 / 图片并回写知识库索引。
 
 ---
 
@@ -56,70 +90,58 @@ flowchart LR
 
 ```text
 inspiration-box/
-├── web/                  # 灵感盒 Web 后端（纯 Python 标准库）+ 零构建亮色前端 + 单测
-│   ├── server.py         # HTTP 服务、口令登录、分享页、API 路由分发
-│   ├── *_routes.py       # 想法收集、RAG 检索、播客 RSS、合集、实验页路由
-│   ├── test_server.py    # 服务端与接口回归测试
-│   ├── test_spark.py     # 想法收集与链接解析安全测试（含 SSRF 拦截）
-│   └── web/              # index.html / styles.css / app.js / radar.js 等静态资源
-├── pipeline/             # 24/7 云端生产管线
-│   ├── fresh_radar.py    # 热点雷达与初筛打分
-│   ├── taste_profile.py  # 划掉/保留偏好自学习引擎
-│   ├── vertex_writer.py  # Vertex AI gemini-4-neon 撰稿引擎
-│   ├── flow_studio.py    # Vertex AI gemini-nano-banana-2.1 封面 + 飞幕兜底
-│   ├── feimu_flow.py     # 飞幕共享池客户端
-│   ├── publish_box.py    # 站点发布与 WebP 媒体打包
-│   ├── purge_dismissed.py# 已划掉条目自动清理与画像回灌
-│   ├── run_cloud_cycle.py# 云端定时周期编排脚本
-│   └── sync_obsidian_from_drive.sh # Google Drive -> 本机 Obsidian 同步
-└── deploy/               # systemd / Nginx / 环境变量 / Vertex 池配置模板
+├── start.sh                    # 一键本地启动脚本（自动生成示例期次与默认口令）
+├── web/                        # 灵感盒 Web 后端（纯 Python 标准库）+ 零构建亮色前端 + 单测
+│   ├── server.py               # HTTP 服务、口令门禁、单期分享、API 路由分发
+│   ├── *_routes.py             # 想法收集、RAG 知识问答、私人播客 RSS、合集与实验室路由
+│   ├── test_server.py          # 服务端全量回归测试
+│   ├── test_spark.py           # 想法收集、链接解析与 SSRF 拦截安全测试
+│   ├── private/*.html          # 鉴权后页面模板（知识问答、合集总览、GPU 实测实验室）
+│   └── web/                    # 极简亮色前端（390px 移动优先、今日热点、播客播放器、GitHub Star）
+├── pipeline/                   # 24/7 云端内容与多模态生产管线
+│   ├── fresh_radar.py          # 多源热点雷达（含 aihot.news）与初筛打分
+│   ├── taste_profile.py        # 基于划掉/收藏反馈的自学习品味画像
+│   ├── vertex_writer.py        # Vertex AI gemini-4-neon 双项目池写稿引擎
+│   ├── flow_studio.py          # Vertex AI gemini-nano-banana-2.1 封面直连 + 飞幕双向兜底
+│   ├── feimu_flow.py           # 飞幕共享 Flow 池客户端
+│   ├── nlm_all_in.py           # NotebookLM Ultra 音频/视频/信息图自动化
+│   ├── publish_box.py          # 发布器（WebP 封面压缩、manifest.json 与 Drive 同步）
+│   ├── purge_dismissed.py      # 划掉条目 10 分钟撤销缓冲后自动全链路清理
+│   ├── run_cloud_cycle.py      # 云端定时周期编排器
+│   └── sync_obsidian_from_drive.sh # Drive <-> Obsidian 双向增量同步
+├── colab/                      # Google Colab 无头 GPU 算力管线（L4 / A100）
+│   ├── colab_obsidian_starmap.py   # 多模态向量化与知识星图构建
+│   ├── colab_multimodal_vault.py   # PDF/PPT/图片/视频多模态知识库解析
+│   ├── colab_gpu_factory.py        # 无头 Colab GPU 工厂编排器
+│   ├── colab_oss_lab.py            # 实测实验室（gpu-lab）多模型压测与对比
+│   ├── colab_oss_tts.py            # 开源 GPU TTS 配音
+│   ├── colab_oss_audio_master.py   # 开源音频母带处理
+│   ├── colab_oss_i2v.py            # 开源图生视频（I2V）
+│   ├── colab_oss_video.py          # 开源视频渲染管线
+│   ├── colab_vlm_judge.py          # 视觉大模型自动质检打分
+│   └── colab_external_ingest.py    # 外部长内容 GPU 转写摄取
+└── deploy/                     # systemd / Nginx / 环境变量 / Vertex 双项目池配置模板
 ```
 
 ---
 
-## 5 分钟快速开始
-
-### 1. 本地启动 Web 站预览
-
-需要 Python 3.11+（Web 服务零第三方强依赖，仅使用 Python 标准库）：
+## 生产部署与自动化测试
 
 ```bash
-git clone https://github.com/ledondev520/inspiration-box.git
-cd inspiration-box
-
-# 跑通全部后端单测
+# 运行全部后端与安全单测
 python3 web/test_server.py
-python3 web/test_spark.py
+PYTHONPATH=pipeline python3 web/test_spark.py
 
-# 启动本地开发服务（默认监听 127.0.0.1:8780）
-mkdir -p /tmp/ibox-data/published
-echo '{"meta":{"updated_at":"2026-01-01T00:00:00+08:00"},"items":[]}' > /tmp/ibox-data/published/manifest.json
-BOX_DATA_DIR=/tmp/ibox-data BOX_PASSCODE=demo1234 python3 web/server.py
+# 前端 JS 语法检查
+for f in web/web/*.js; do node --check "$f"; done
 ```
 
-浏览器打开 `http://127.0.0.1:8780`，输入口令 `demo1234` 即可体验完整界面。
-
-### 2. 配置 GCP Vertex AI 与云端定时生产
-
-1. 复制环境变量与双项目池模板并填入你自己的 GCP 项目与密钥（**切勿提交真实密钥进 Git**）：
-   ```bash
-   cp deploy/env.example /etc/ultra-runner/env
-   cp deploy/vertex-pool.json.example /etc/h3-studio/vertex-pool.json
-   ```
-2. 测试 Vertex AI 封面直连生成：
-   ```bash
-   set -a && source /etc/ultra-runner/env && set +a
-   python3 pipeline/flow_studio.py --run 1 --skip-video --publish
-   ```
-3. 按需安装 `deploy/` 下的 `surprise-box.service.example`、`ultra-runner-2h.timer.example`、`box-purge-dismissed.timer.example` 和 `nginx-box.conf.example` 即可在任意一台 1C2G Ubuntu VPS 上 24/7 自动运行。
-
----
+生产环境可直接参考 `deploy/surprise-box.service.example`、`deploy/ultra-runner-2h.timer.example`、`deploy/box-purge-dismissed.timer.example` 与 `deploy/nginx-box.conf.example` 在任意 Ubuntu 1C2G VPS 上部署。
 
 ## 安全与脱敏说明
 
-- 本开源仓库不包含任何真实 API Key、访问口令、域名、私密笔记或用户数据。
-- 所有外部服务地址、GCP 项目 ID、Obsidian 路径和 rclone 远端名称均通过环境变量注入（详见 `deploy/env.example`）。
-- 建议将 `server.py` 置于 Nginx HTTPS 反向代理后，并设置强口令与独立的 `BOX_SYNC_TOKEN`。
+- 本仓库不包含任何真实 API Key、访问口令、域名、私密笔记或用户数据。
+- 所有外部服务地址、GCP 项目 ID、Obsidian 路径与 rclone 远端名称均通过环境变量注入（见 `deploy/env.example`）。
 
 ## License
 
