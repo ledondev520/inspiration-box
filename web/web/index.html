@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="theme-color" content="#f6f6f3">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="灵感盒">
+  <title>灵感盒</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon-192.png" sizes="192x192" type="image/png">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png">
+  <script>
+    (function(){
+      try {
+        var t = localStorage.getItem("sbox_theme");
+        if (t === "dark") {
+          document.documentElement.setAttribute("data-theme", "dark");
+          var m = document.querySelector('meta[name="theme-color"]');
+          if (m) m.setAttribute("content", "#0e0e10");
+        }
+      } catch (e) {}
+      try {
+        if (!/(?:^|[#&])(?:share|s)=/.test(location.hash || "")) {
+          window.__sboxBoot = fetch("api/box", { credentials: "same-origin" }).catch(function(){ return null; });
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="components.css">
+  <link rel="stylesheet" href="triage.css">
+  <link rel="stylesheet" href="gpu-lab.css">
+  <link rel="stylesheet" href="player.css">
+  <link rel="stylesheet" href="spark.css">
+  <link rel="stylesheet" href="radar.css">
+</head>
+<body>
+  <div id="gate-view" class="gate hidden" role="main" aria-label="私密入口验证">
+    <div class="gate-card">
+      <div class="gate-mark" aria-hidden="true">
+        <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+          <rect x="3" y="3" width="22" height="22" rx="6" stroke="currentColor" stroke-width="1.8"/>
+          <rect x="9" y="9" width="10" height="10" rx="2.5" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.6"/>
+          <circle cx="14" cy="14" r="2" fill="currentColor"/>
+        </svg>
+      </div>
+      <h1>灵感盒</h1>
+      <form id="gate-form" class="gate-form" autocomplete="on">
+        <label for="passcode-input" class="field-label">访问口令</label>
+        <input id="passcode-input" name="passcode" type="password" autocomplete="current-password" required autofocus placeholder="请输入口令">
+        <div id="gate-error" class="field-error hidden" role="alert"></div>
+        <button id="gate-submit" type="submit" class="btn-primary">进入</button>
+      </form>
+      <p class="gate-foot">本机记住 30 天 · <a class="gate-gh-link" href="https://github.com/ledondev520/inspiration-box" target="_blank" rel="noopener noreferrer">GitHub 开源</a></p>
+    </div>
+  </div>
+
+  <div id="app-shell" class="shell hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <button id="brand-btn" class="brand" type="button" aria-label="回到灵感盒首页">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+              <rect x="2.5" y="2.5" width="19" height="19" rx="5" stroke="currentColor" stroke-width="1.8"/>
+              <rect x="8" y="8" width="8" height="8" rx="2" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.6"/>
+              <circle cx="12" cy="12" r="1.7" fill="currentColor"/>
+            </svg>
+          </span>
+          <span class="brand-title">灵感盒</span>
+          <span id="top-count" class="top-count mono"></span>
+        </button>
+
+        <div class="topbar-actions">
+          <a id="github-star-btn" class="gh-star-btn" href="https://github.com/ledondev520/inspiration-box" target="_blank" rel="noopener noreferrer" title="在 GitHub 给灵感盒点 Star" aria-label="在 GitHub 给灵感盒点 Star">
+            <svg class="gh-mark" viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+            <svg class="gh-star-ico" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8l1.92 3.89 4.29.62-3.1 3.02.73 4.27L8 11.58 4.16 13.6l.73-4.27-3.1-3.02 4.29-.62L8 1.8Z"/></svg>
+            <span class="gh-star-lbl">Star</span>
+          </a>
+          <button id="search-btn" class="icon-btn" type="button" title="搜索（/）" aria-label="搜索"></button>
+          <button id="spark-add-btn" class="icon-btn" type="button" title="记想法或贴链接" aria-label="记想法或贴链接"></button>
+          <a id="ask-btn" class="icon-btn" href="ask.html" title="问我的笔记" aria-label="问我的笔记"></a>
+          <div class="more-wrap">
+            <button id="more-btn" class="icon-btn" type="button" title="更多" aria-label="更多" aria-expanded="false"></button>
+            <div id="more-menu" class="more-popover hidden" role="menu">
+              <a id="starmap-btn" class="more-item" href="starmap.html" role="menuitem"><span class="m-ico" data-mico="starmap"></span><span>知识星图</span></a>
+              <a id="anthology-btn" class="more-item" href="anthology.html" role="menuitem"><span class="m-ico" data-mico="book"></span><span>合集总览</span></a>
+              <a id="gpulab-btn" class="more-item" href="gpu-lab.html" role="menuitem"><span class="m-ico" data-mico="gpulab"></span><span>实测实验室</span></a>
+              <a id="midterm-btn" class="more-item hidden" href="midterm.html" role="menuitem"><span class="m-ico" data-mico="target"></span><span>半程大串烧</span></a>
+              <a id="master-nb-btn" class="more-item hidden" href="#" target="_blank" rel="noopener noreferrer" role="menuitem"><span class="m-ico" data-mico="ext"></span><span>总合集笔记本</span></a>
+              <div class="more-sep" id="more-sep-1"></div>
+              <button id="rss-btn" class="more-item hidden" type="button" role="menuitem"><span class="m-ico" data-mico="rss"></span><span>私人播客订阅</span></button>
+              <a id="shortcut-btn" class="more-item hidden" href="api/shortcut/install" role="menuitem"><span class="m-ico" data-mico="bolt"></span><span>iOS 快捷投喂</span></a>
+              <button id="share-btn" class="more-item hidden" type="button" role="menuitem"><span class="m-ico" data-mico="share"></span><span>复制分享链接</span></button>
+              <button id="refresh-btn" class="more-item" type="button" role="menuitem"><span class="m-ico" data-mico="refresh"></span><span>同步最新期</span></button>
+              <button id="theme-btn" class="more-item" type="button" role="menuitem"><span class="m-ico" id="theme-ico"></span><span id="theme-lbl">切换夜间模式</span></button>
+              <button id="logout-btn" class="more-item danger" type="button" role="menuitem"><span class="m-ico" data-mico="lock"></span><span>锁定离开</span></button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="search-drawer" class="search-drawer hidden" role="search">
+        <div class="search-drawer-inner">
+          <input id="search-input" class="search-input" type="search" autocomplete="off" spellcheck="false" placeholder="搜标题、正文或期号（如 16 / 护膝 / 买断）">
+          <span id="search-stat" class="search-stat mono hidden"></span>
+          <button id="search-clear" class="icon-btn" type="button" title="关闭搜索" aria-label="关闭搜索"></button>
+        </div>
+      </div>
+    </header>
+
+    <main id="list-view" class="page-wrap">
+      <nav id="slot-tabs" class="tab-strip" role="tablist" aria-label="按方向筛选"></nav>
+      <section id="daily-strip-slot" aria-label="今日灵感盲盒"></section>
+      <section id="hero-slot" aria-label="最新一期推荐"></section>
+      <section id="feed-stream" class="feed-stream" aria-live="polite"></section>
+    </main>
+
+    <main id="spark-view" class="spark-wrap hidden" aria-live="polite"></main>
+
+    <main id="triage-view" class="triage-wrap hidden" aria-live="polite"></main>
+
+    <main id="detail-view" class="detail-wrap hidden" aria-live="polite"></main>
+
+    <nav id="bottom-nav" class="bottom-nav" role="tablist" aria-label="主导航">
+      <button type="button" class="bnav-btn active" data-nav="gallery" role="tab">
+        <span class="bnav-ico" data-ico="gallery"></span>
+        <span>画廊</span>
+      </button>
+      <button type="button" class="bnav-btn" data-nav="spark" role="tab">
+        <span class="bnav-ico" data-ico="collide"></span>
+        <span>碰撞</span>
+        <span id="spark-badge" class="bnav-badge soft mono hidden">0</span>
+      </button>
+      <button type="button" class="bnav-btn" data-nav="triage" role="tab">
+        <span class="bnav-ico" data-ico="triage"></span>
+        <span>划卡</span>
+        <span id="triage-badge" class="bnav-badge mono hidden">0</span>
+      </button>
+      <button type="button" class="bnav-btn" data-nav="starred" role="tab">
+        <span class="bnav-ico" data-ico="starred"></span>
+        <span>精选</span>
+        <span id="starred-badge" class="bnav-badge soft mono hidden">0</span>
+      </button>
+    </nav>
+
+    <div id="detail-dock" class="detail-dock hidden" role="toolbar" aria-label="快速标注栏"></div>
+  </div>
+
+  <div id="note-sheet-backdrop" class="sheet-backdrop hidden" aria-hidden="true">
+    <div class="bottom-sheet" role="dialog" aria-modal="true" aria-label="留一句想法">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-head">
+        <h3 id="sheet-title">留一句想法</h3>
+        <button type="button" id="sheet-close" class="icon-btn" aria-label="关闭"></button>
+      </div>
+      <input id="sheet-note-input" type="text" maxlength="500" placeholder="记一句想法...">
+      <button type="button" id="sheet-note-save" class="btn-primary">保存</button>
+    </div>
+  </div>
+
+  <div id="spark-sheet-backdrop" class="sheet-backdrop hidden" aria-hidden="true">
+    <div class="bottom-sheet" role="dialog" aria-modal="true" aria-label="记想法或贴链接">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-head">
+        <h3>记想法 / 贴链接</h3>
+        <button type="button" id="spark-sheet-close" class="icon-btn" aria-label="关闭"></button>
+      </div>
+      <form id="spark-sheet-form" class="gate-form">
+        <input id="spark-sheet-input" type="text" maxlength="600" placeholder="写一句想法，或直接贴一条文章/论文链接...">
+        <button id="spark-sheet-save" type="submit" class="btn-primary">记下并翻翻老笔记</button>
+      </form>
+      <div id="spark-sheet-echoes" class="sheet-echoes"></div>
+    </div>
+  </div>
+
+  <div id="share-sheet-backdrop" class="sheet-backdrop hidden" aria-hidden="true">
+    <div class="bottom-sheet share-sheet" role="dialog" aria-modal="true" aria-label="分享本期海报与链接">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-head">
+        <h3 id="share-sheet-title">分享本期</h3>
+        <button type="button" id="share-sheet-close" class="icon-btn" aria-label="关闭"></button>
+      </div>
+      <div class="share-poster-frame">
+        <div id="share-poster-loading" class="share-poster-loading">正在生成分享海报...</div>
+        <img id="share-poster-img" class="share-poster-img hidden" alt="分享海报">
+      </div>
+      <div class="share-sheet-actions">
+        <button type="button" id="share-poster-send" class="btn-primary">发海报图</button>
+        <button type="button" id="share-link-copy" class="btn-secondary">复制链接</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite">
+    <span id="toast-text"></span>
+    <button id="toast-undo" type="button" class="toast-undo hidden">撤销</button>
+  </div>
+
+  <script src="charts.js"></script>
+  <script src="canvas-viewer.js"></script>
+  <script src="study.js"></script>
+  <script src="triage.js"></script>
+  <script src="gpu-lab.js"></script>
+  <script src="player.js"></script>
+  <script src="slides.js"></script>
+  <script src="detail-helpers.js"></script>
+  <script src="spark.js"></script>
+  <script src="radar.js"></script>
+  <script src="ai-assist.js"></script>
+  <script src="share-poster.js"></script>
+  <script src="offline-detail.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

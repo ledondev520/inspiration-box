@@ -1,0 +1,10 @@
+[Unit]
+Description=Inspiration Box 3-Hour Cloud Production Cycle Timer
+
+[Timer]
+OnCalendar=*-*-* 00/3:06:00
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

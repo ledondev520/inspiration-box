@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="theme-color" content="#f6f6f3">
+  <title>36 期灵感盒典藏年鉴</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="gpu-lab.css">
+  <link rel="stylesheet" href="anthology.css">
+</head>
+<body class="anth-page">
+  <header class="anth-top">
+    <div class="anth-top-l">
+      <a class="anth-ibtn" href="./" title="返回灵感盒" aria-label="返回灵感盒">
+        <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
+      </a>
+      <span class="anth-title" id="anth-title">合集总览</span>
+      <span id="anth-prog-pill" class="anth-pill anth-mono">加载中</span>
+    </div>
+    <div class="anth-top-r">
+      <a class="anth-ibtn" id="anth-export-btn" href="api/anthology/export" title="下载离线合集" aria-label="下载离线合集">
+        <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+      </a>
+    </div>
+  </header>
+
+  <main class="anth-main">
+    <section id="anth-hero" class="anth-card" aria-label="合集总览"></section>
+    <div class="anth-seg" id="anth-seg" role="tablist" aria-label="合集分区">
+      <button type="button" class="anth-tab active" data-tab="toc">全部目录</button>
+      <button type="button" class="anth-tab" data-tab="bench">主题分布</button>
+      <button type="button" class="anth-tab" id="anth-tab-star" data-tab="star">跨界发现</button>
+      <button type="button" class="anth-tab" data-tab="media">金句短片</button>
+    </div>
+    <section id="anth-stage" aria-live="polite"></section>
+  </main>
+
+  <script src="gpu-lab.js"></script>
+  <script src="anthology-page.js"></script>
+</body>
+</html>

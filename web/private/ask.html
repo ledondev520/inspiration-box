@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="theme-color" content="#f6f6f3">
+  <title>问我的知识库</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <script>
+    (function(){
+      try {
+        if (localStorage.getItem("sbox_theme") === "dark") {
+          document.documentElement.setAttribute("data-theme", "dark");
+          var m = document.querySelector('meta[name="theme-color"]');
+          if (m) m.setAttribute("content", "#0e0e10");
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="ask.css">
+</head>
+<body class="ask-page">
+  <header class="ask-top">
+    <div class="ask-top-l">
+      <a class="ask-ibtn" href="./" title="返回灵感盒" aria-label="返回灵感盒">
+        <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
+      </a>
+      <span class="ask-title">问知识库</span>
+      <span id="ask-meta-pill" class="ask-pill ask-mono">加载中</span>
+    </div>
+    <div class="ask-top-r">
+      <a class="ask-ibtn" href="starmap.html" title="知识星图" aria-label="知识星图">
+        <svg viewBox="0 0 24 24"><circle cx="6" cy="17" r="2.2"/><circle cx="12" cy="7" r="2.2"/><circle cx="18.5" cy="15" r="2.2"/><path d="M7.6 15.2 10.6 9M13.6 8.8l3.5 4.4M8.2 16.6l8.1-1.2"/></svg>
+      </a>
+    </div>
+  </header>
+
+  <main class="ask-main">
+    <form id="ask-form" class="ask-card">
+      <div class="ask-media-row" role="tablist" aria-label="内容类型">
+        <button type="button" class="ask-chip active" data-media="all">全部</button>
+        <button type="button" class="ask-chip" data-media="note">笔记</button>
+        <button type="button" class="ask-chip" data-media="image">图片</button>
+        <button type="button" class="ask-chip" data-media="pdf">文档</button>
+        <button type="button" class="ask-chip" data-media="pptx">PPT</button>
+        <button type="button" class="ask-chip" data-media="video">视频</button>
+      </div>
+      <div class="ask-toolbar">
+        <div class="ask-scope-row" role="tablist" aria-label="来源范围">
+          <button type="button" class="ask-mini active" data-scope="all">全库</button>
+          <button type="button" class="ask-mini" data-scope="box">灵感盒</button>
+          <button type="button" class="ask-mini" data-scope="legacy">老笔记</button>
+        </div>
+        <button type="button" id="ask-synth-toggle" class="ask-synth-btn" aria-pressed="false" title="切换直接总结或只看原文">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></svg>
+          <span id="ask-synth-lbl">直接翻原文</span>
+        </button>
+      </div>
+      <div class="ask-input-row">
+        <textarea id="ask-input" rows="2" maxlength="400" placeholder="想翻什么老笔记或资料，直接问..."></textarea>
+        <button id="ask-send" class="ask-send" type="submit" aria-label="发送提问">
+          <svg viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+        </button>
+      </div>
+      <div id="ask-presets" class="ask-presets"></div>
+    </form>
+
+    <section id="ask-result" aria-live="polite"></section>
+  </main>
+
+  <div id="ask-toast" class="ask-toast" role="status" aria-live="polite"></div>
+  <script src="ask-page.js"></script>
+</body>
+</html>

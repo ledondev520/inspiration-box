@@ -1,0 +1,14 @@
+[
+  {
+    "label": "vertex",
+    "project": "YOUR_GCP_PROJECT_ID",
+    "api_key_file": "vertex-api-key",
+    "sa_file": "gcs-sa.json"
+  },
+  {
+    "label": "vertex2",
+    "project": "YOUR_BACKUP_GCP_PROJECT_ID",
+    "api_key_file": "vertex-api-key-2",
+    "sa_file": "vertex-sa-2.json"
+  }
+]

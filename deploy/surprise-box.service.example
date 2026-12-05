@@ -1,0 +1,20 @@
+[Unit]
+Description=Inspiration Box Private Web App
+After=network-online.target
+
+[Service]
+Type=simple
+User=surprise-box
+Group=surprise-box
+WorkingDirectory=/opt/surprise-box
+Environment=BOX_HOST=127.0.0.1
+Environment=BOX_PORT=8780
+Environment=BOX_DATA_DIR=/var/lib/surprise-box
+Environment=BOX_PUBLIC_URL=https://example.com/box
+EnvironmentFile=-/etc/surprise-box/env
+ExecStart=/usr/bin/python3 /opt/surprise-box/server.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

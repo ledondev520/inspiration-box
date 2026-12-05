@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    name: Syntax, Unit Tests & Hygiene Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Compile-check all Python files
+        run: |
+          python3 - <<'PY'
+          import pathlib, py_compile
+          files = sorted(pathlib.Path('.').rglob('*.py'))
+          for p in files:
+              py_compile.compile(str(p), doraise=True)
+          print(f'Compiled {len(files)} Python files cleanly.')
+          PY
+      - name: Syntax-check all frontend JS files
+        run: |
+          for f in web/web/*.js; do
+            node --check "$f"
+          done
+      - name: Run server and spark unit tests
+        run: |
+          python3 web/test_server.py
+          PYTHONPATH=pipeline python3 web/test_spark.py
+      - name: File size and secret hygiene check
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          secret_re = re.compile(r'(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z]{20,}|AQ\.Ab[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,})')
+          over = []
+          leaks = []
+          for p in sorted(pathlib.Path('.').rglob('*')):
+              if not p.is_file() or p.suffix not in {'.py', '.js', '.css', '.html', '.sh'}:
+                  continue
+              txt = p.read_text(encoding='utf-8', errors='ignore')
+              n = len(txt.splitlines())
+              if n > 1100:
+                  over.append((n, str(p)))
+              if secret_re.search(txt):
+                  leaks.append(str(p))
+          if over or leaks:
+              print('OVER 1100:', over, 'LEAKS:', leaks, file=sys.stderr)
+              sys.exit(1)
+          print('Hygiene check PASSED.')
+          PY

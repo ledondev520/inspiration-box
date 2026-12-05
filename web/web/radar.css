@@ -1,0 +1,142 @@
+/* Minimal daylight 390px AIHOT radar list styles */
+.radar-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 4px 0 12px;
+  flex-wrap: wrap;
+}
+.radar-pills {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.radar-pills::-webkit-scrollbar { display: none; }
+.radar-pill {
+  border: 1px solid var(--line, #e4e4df);
+  background: var(--card, #ffffff);
+  color: var(--ink-2, #4b4f4a);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: 999px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.radar-pill.active {
+  background: var(--accent, #1f4a2c);
+  border-color: var(--accent, #1f4a2c);
+  color: #ffffff;
+  font-weight: 600;
+}
+.radar-ts {
+  font-size: 11px;
+  color: var(--ink-3, #7a7e77);
+}
+.radar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.radar-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--card, #ffffff);
+  border: 1px solid var(--line, #e6e6e1);
+  border-radius: 14px;
+  padding: 13px 14px;
+}
+.radar-main {
+  min-width: 0;
+  flex: 1;
+}
+.radar-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+  font-size: 11px;
+  color: var(--ink-3, #757a73);
+}
+.radar-badge {
+  color: var(--accent, #1f4a2c);
+  background: rgba(31, 74, 44, 0.08);
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.radar-src {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.radar-title {
+  display: block;
+  font-size: 15px;
+  line-height: 1.4;
+  font-weight: 600;
+  color: var(--ink, #171a16);
+  text-decoration: none;
+  margin-bottom: 4px;
+}
+.radar-title:hover { color: var(--accent, #1f4a2c); }
+.radar-sum {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-2, #555a53);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.radar-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding-top: 2px;
+}
+.radar-ico-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--line, #e4e4df);
+  background: transparent;
+  color: var(--ink-2, #4b4f4a);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  text-decoration: none;
+}
+.radar-ico-btn:hover {
+  border-color: var(--accent, #1f4a2c);
+  color: var(--accent, #1f4a2c);
+}
+.radar-ico-btn.queued {
+  border-color: var(--accent, #1f4a2c);
+  background: rgba(31, 74, 44, 0.1);
+  color: var(--accent, #1f4a2c);
+  cursor: default;
+}
+.radar-run-pill {
+  border: 1px solid var(--accent, #1f4a2c);
+  background: rgba(31, 74, 44, 0.08);
+  color: var(--accent, #1f4a2c);
+  border-radius: 999px;
+  padding: 4px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.radar-empty {
+  text-align: center;
+  padding: 36px 16px;
+  color: var(--ink-3, #7a7e77);
+  font-size: 13px;
+}
