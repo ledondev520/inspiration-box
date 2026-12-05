@@ -18,7 +18,7 @@ KIT_DIR = Path(os.environ.get("ULTRA_KIT_HOME", "/var/lib/ultra-runner"))
 TASTE_PATH = KIT_DIR / "taste_profile.json"
 STATE_PATH = KIT_DIR / "inspiration_3day_state.json"
 MANIFEST_PATH = Path(os.environ.get("BOX_MANIFEST_PATH", "/var/lib/surprise-box/published/manifest.json"))
-ENTITY_COOLDOWN_HOURS = int(os.environ.get("BOX_ENTITY_COOLDOWN_HOURS", "72"))
+ENTITY_COOLDOWN_HOURS = int(os.environ.get("BOX_ENTITY_COOLDOWN_HOURS", "24"))
 FEEDBACK_PATHS = (
     Path(os.environ.get("BOX_FEEDBACK_PATH", "/var/lib/surprise-box/feedback.json")),
     KIT_DIR / "feedback_mirror.json",
@@ -438,16 +438,15 @@ def score_signal(
         adj += bon
         reasons.append(f"like_match({','.join(pos_hits[:3])}):+{bon}")
 
-    # 72h entity cooldown: prevent back-to-back episodes on the same company/ecosystem
+    # 24h gentle entity soft-penalty: avoid repeating the same angle back-to-back without blocking major new launches
     rec_map = recent_entities if recent_entities is not None else recent_published_entities()
     title_ents = extract_entities(f"{sig.get('title', '')} {sig.get('summary', '')}")
     cool_hits = sorted(e for e in title_ents if e in rec_map)
     if cool_hits:
-        max_hits = max(len(rec_map[e]) for e in cool_hits)
-        pen = -45 if max_hits >= 2 else -35
+        pen = -18
         adj += pen
         reasons.append(f"entity_cooldown_{ENTITY_COOLDOWN_HOURS}h({','.join(cool_hits[:3])}):{pen}")
-    return max(-60, min(32, adj)), reasons
+    return max(-48, min(32, adj)), reasons
 
 
 def build_prompt_taste_block() -> str:
@@ -469,7 +468,7 @@ def build_prompt_taste_block() -> str:
             for ent, rows in sorted(rec_ents.items())
         )
         lines.append(
-            f"- 近 {ENTITY_COOLDOWN_HOURS} 小时已覆盖主体（冷却期内严禁连续再选同公司/同产品，必须切换新主角）：{ent_desc}"
+            f"- 近 {ENTITY_COOLDOWN_HOURS} 小时已发期次涉及的主体（避免重复同一事件或同一角度；若有全新重磅发布仍可选）：{ent_desc}"
         )
     if avoid:
         lines.append("- 用户已划掉删除的题材（明确不感兴趣，同类方向严禁再选再写）：" + "；".join(avoid[-12:]))
@@ -488,7 +487,7 @@ if __name__ == "__main__":
         "dismissed_count": len(p.get("dismissed_history") or []),
         "liked_count": len(p.get("liked_history") or []),
         "negative_tokens_count": len(p.get("negative_tokens") or {}),
-        "recent_72h_entities": {k: [r["run_number"] for r in v] for k, v in sorted(rec.items())},
+        f"recent_{ENTITY_COOLDOWN_HOURS}h_entities": {k: [r["run_number"] for r in v] for k, v in sorted(rec.items())},
         "top_negative": sorted((p.get("negative_tokens") or {}).items(), key=lambda kv: kv[1])[:12],
         "top_positive": sorted((p.get("positive_tokens") or {}).items(), key=lambda kv: -kv[1])[:12],
     }, ensure_ascii=False, indent=2))
