@@ -17,11 +17,58 @@ from typing import Any
 KIT_DIR = Path(os.environ.get("ULTRA_KIT_HOME", "/var/lib/ultra-runner"))
 TASTE_PATH = KIT_DIR / "taste_profile.json"
 STATE_PATH = KIT_DIR / "inspiration_3day_state.json"
+MANIFEST_PATH = Path(os.environ.get("BOX_MANIFEST_PATH", "/var/lib/surprise-box/published/manifest.json"))
+ENTITY_COOLDOWN_HOURS = int(os.environ.get("BOX_ENTITY_COOLDOWN_HOURS", "72"))
 FEEDBACK_PATHS = (
     Path(os.environ.get("BOX_FEEDBACK_PATH", "/var/lib/surprise-box/feedback.json")),
     KIT_DIR / "feedback_mirror.json",
 )
 TZ = dt.timezone(dt.timedelta(hours=8))
+
+def _ent_re(en_terms: tuple[str, ...], zh_terms: tuple[str, ...] = ()) -> re.Pattern[str]:
+    """Match Latin entity terms with ASCII boundaries (works cleanly next to CJK chars) + CJK aliases."""
+    parts: list[str] = []
+    if en_terms:
+        parts.append(r"(?<![A-Za-z])(?:" + "|".join(en_terms) + r")(?![A-Za-z])")
+    parts.extend(zh_terms)
+    return re.compile("|".join(parts), re.I)
+
+
+# Canonical entity/company patterns for 72h repeat-subject cooldown
+_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Nvidia", _ent_re(("nvidia", "blackwell", "hopper", "cuda"), ("英伟达", "黄仁勋"))),
+    ("OpenAI", _ent_re(("openai", "chatgpt", "sora", "codex"), ("奥特曼",))),
+    ("Anthropic", _ent_re(("anthropic", "claude"))),
+    ("Google", _ent_re(("google", "deepmind", "gemini", "vertex", "alphabet"), ("谷歌",))),
+    ("Meta", _ent_re(("meta", "llama", r"ray-?ban"), ("扎克伯格",))),
+    ("Apple", _ent_re(("apple", "iphone", "macos"), ("苹果",))),
+    ("Microsoft", _ent_re(("microsoft", "copilot", "azure"), ("微软",))),
+    ("Amazon", _ent_re(("amazon", "aws", "chronos"), ("亚马逊",))),
+    ("Tesla", _ent_re(("tesla", "optimus", "cybercab"), ("特斯拉",))),
+    ("SpaceX", _ent_re(("spacex", "starlink", "starship"))),
+    ("xAI", _ent_re(("xai", "grok"))),
+    ("DeepSeek", _ent_re(("deepseek",), ("深度求索",))),
+    ("Alibaba", _ent_re(("qwen", "alibaba"), ("千问", "通义", "阿里"))),
+    ("ByteDance", _ent_re(("bytedance", "doubao", "seedance", "tiktok"), ("字节", "豆包"))),
+    ("MiniMax", _ent_re(("minimax",), ("海螺",))),
+    ("Tencent", _ent_re(("tencent",), ("腾讯", "混元", "元宝"))),
+    ("Huawei", _ent_re(("huawei",), ("华为", "昇腾", "鸿蒙"))),
+    ("ComfyUI", _ent_re(("comfyui", "comfy"))),
+    ("Cursor", _ent_re(("cursor", "anysphere"))),
+    ("Perplexity", _ent_re(("perplexity",))),
+    ("Figma", _ent_re(("figma",))),
+    ("Vercel", _ent_re(("vercel",))),
+    ("Notion", _ent_re(("notion",))),
+    ("Midjourney", _ent_re(("midjourney",))),
+    ("HuggingFace", _ent_re((r"hugging\s*face", "huggingface"))),
+    ("Stripe", _ent_re(("stripe",))),
+    ("Cloudflare", _ent_re(("cloudflare",))),
+    ("Shopify", _ent_re(("shopify",))),
+    ("Intel", _ent_re(("intel",), ("英特尔",))),
+    ("AMD", _ent_re(("amd",), ("苏姿丰",))),
+    ("TSMC", _ent_re(("tsmc",), ("台积电",))),
+)
+_RECENT_ENT_CACHE: dict[str, Any] = {"key": None, "data": {}}
 
 # Generic words that must NEVER become negative penalty tokens when an episode is dismissed
 GENERIC_STOPWORDS = {
@@ -261,8 +308,100 @@ def sync_from_state_and_feedback() -> dict[str, Any]:
     return prof
 
 
-def score_signal(sig: dict[str, Any], profile: dict[str, Any] | None = None) -> tuple[int, list[str]]:
-    """Compute editorial + personal taste score adjustment for a radar candidate."""
+def extract_entities(text: str) -> set[str]:
+    """Extract canonical company/product entity names for repeat-subject cooldown."""
+    blob = str(text or "")
+    if not blob:
+        return set()
+    return {name for name, pat in _ENTITY_PATTERNS if pat.search(blob)}
+
+
+def _parse_iso_dt(raw: str) -> dt.datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        d = dt.datetime.fromisoformat(s)
+        return d if d.tzinfo else d.replace(tzinfo=TZ)
+    except Exception:
+        return None
+
+
+def recent_published_entities(
+    hours: int = ENTITY_COOLDOWN_HOURS,
+    *,
+    now: dt.datetime | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Return canonical entities published within the last `hours` hours."""
+    if hours <= 0:
+        return {}
+    ref_now = now or dt.datetime.now(TZ)
+    st_mtime = STATE_PATH.stat().st_mtime if STATE_PATH.is_file() else 0.0
+    mf_mtime = MANIFEST_PATH.stat().st_mtime if MANIFEST_PATH.is_file() else 0.0
+    cache_key = (str(STATE_PATH), st_mtime, str(MANIFEST_PATH), mf_mtime, hours) if now is None else None
+    if cache_key is not None and _RECENT_ENT_CACHE.get("key") == cache_key:
+        return _RECENT_ENT_CACHE["data"]
+
+    cutoff = ref_now - dt.timedelta(hours=hours)
+    rows: list[dict[str, Any]] = []
+    seen_rn: set[int] = set()
+    if STATE_PATH.is_file():
+        try:
+            st = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            for r in st.get("runs") or []:
+                if not isinstance(r, dict):
+                    continue
+                rn = int(r.get("run_number") or 0)
+                ts = _parse_iso_dt(str(r.get("timestamp") or ""))
+                if ts and ts >= cutoff:
+                    rows.append({
+                        "run_number": rn,
+                        "topic": str(r.get("topic") or "").strip(),
+                        "timestamp": ts.isoformat(timespec="seconds"),
+                    })
+                    if rn:
+                        seen_rn.add(rn)
+        except Exception:
+            pass
+    if MANIFEST_PATH.is_file():
+        try:
+            mf = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+            eps = mf.get("episodes") if isinstance(mf, dict) else mf
+            for ep in (eps or []):
+                if not isinstance(ep, dict):
+                    continue
+                rn = int(ep.get("run_number") or 0)
+                if rn and rn in seen_rn:
+                    continue
+                ts = _parse_iso_dt(str(ep.get("published_at") or ep.get("timestamp") or ""))
+                if ts and ts >= cutoff:
+                    rows.append({
+                        "run_number": rn,
+                        "topic": f"{ep.get('title') or ''} {ep.get('short_title') or ''}".strip(),
+                        "timestamp": ts.isoformat(timespec="seconds"),
+                    })
+        except Exception:
+            pass
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        for ent in extract_entities(row["topic"]):
+            out.setdefault(ent, []).append(row)
+    if cache_key is not None:
+        _RECENT_ENT_CACHE["key"] = cache_key
+        _RECENT_ENT_CACHE["data"] = out
+    return out
+
+
+def score_signal(
+    sig: dict[str, Any],
+    profile: dict[str, Any] | None = None,
+    *,
+    recent_entities: dict[str, list[dict[str, Any]]] | None = None,
+) -> tuple[int, list[str]]:
+    """Compute editorial + personal taste + 72h entity cooldown adjustment for a radar candidate."""
     if sig.get("tier") == "user_vip":
         return 0, ["vip"]
     prof = profile if profile is not None else load_profile()
@@ -298,7 +437,17 @@ def score_signal(sig: dict[str, Any], profile: dict[str, Any] | None = None) -> 
         bon = min(20, sum(int(pos_map[t]) for t in pos_hits))
         adj += bon
         reasons.append(f"like_match({','.join(pos_hits[:3])}):+{bon}")
-    return max(-48, min(32, adj)), reasons
+
+    # 72h entity cooldown: prevent back-to-back episodes on the same company/ecosystem
+    rec_map = recent_entities if recent_entities is not None else recent_published_entities()
+    title_ents = extract_entities(f"{sig.get('title', '')} {sig.get('summary', '')}")
+    cool_hits = sorted(e for e in title_ents if e in rec_map)
+    if cool_hits:
+        max_hits = max(len(rec_map[e]) for e in cool_hits)
+        pen = -45 if max_hits >= 2 else -35
+        adj += pen
+        reasons.append(f"entity_cooldown_{ENTITY_COOLDOWN_HOURS}h({','.join(cool_hits[:3])}):{pen}")
+    return max(-60, min(32, adj)), reasons
 
 
 def build_prompt_taste_block() -> str:
@@ -308,11 +457,20 @@ def build_prompt_taste_block() -> str:
     liked = [str(x.get("topic") or "").strip() for x in (prof.get("liked_history") or [])[-8:] if x.get("topic")]
     neg_top = sorted((prof.get("negative_tokens") or {}).items(), key=lambda kv: kv[1])[:16]
     neg_words = [k for k, _ in neg_top]
+    rec_ents = recent_published_entities()
     lines = [
         "【用户长期兴趣信道与避雷画像（持续自学习，务必严守）】",
         f"- 核心关注：{prof.get('focus_statement')}",
         "- 品牌名纠偏：凡提及自家视频/图像工作台，统一写「飞幕」（严禁写「飞木」）。",
     ]
+    if rec_ents:
+        ent_desc = "、".join(
+            f"{ent}(" + "/".join(f"R{r['run_number']}" for r in rows[-2:] if r.get("run_number")) + ")"
+            for ent, rows in sorted(rec_ents.items())
+        )
+        lines.append(
+            f"- 近 {ENTITY_COOLDOWN_HOURS} 小时已覆盖主体（冷却期内严禁连续再选同公司/同产品，必须切换新主角）：{ent_desc}"
+        )
     if avoid:
         lines.append("- 用户已划掉删除的题材（明确不感兴趣，同类方向严禁再选再写）：" + "；".join(avoid[-12:]))
     if neg_words:
@@ -324,11 +482,13 @@ def build_prompt_taste_block() -> str:
 
 if __name__ == "__main__":
     p = sync_from_state_and_feedback()
+    rec = recent_published_entities()
     print(json.dumps({
         "ok": True,
         "dismissed_count": len(p.get("dismissed_history") or []),
         "liked_count": len(p.get("liked_history") or []),
         "negative_tokens_count": len(p.get("negative_tokens") or {}),
+        "recent_72h_entities": {k: [r["run_number"] for r in v] for k, v in sorted(rec.items())},
         "top_negative": sorted((p.get("negative_tokens") or {}).items(), key=lambda kv: kv[1])[:12],
         "top_positive": sorted((p.get("positive_tokens") or {}).items(), key=lambda kv: -kv[1])[:12],
     }, ensure_ascii=False, indent=2))

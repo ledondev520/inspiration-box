@@ -1,8 +1,8 @@
 [Unit]
-Description=Inspiration Box 3-Hour Cloud Production Cycle Timer
+Description=Inspiration Box Cloud Production Cycle Timer (3 curated episodes/day: 08:06 / 14:06 / 20:06 UTC+8)
 
 [Timer]
-OnCalendar=*-*-* 00/3:06:00
+OnCalendar=*-*-* 00,06,12:06:00
 RandomizedDelaySec=120
 Persistent=true
 
