@@ -65,6 +65,9 @@ def fetch_fresh_radar_brief(slot_code: str) -> dict:
     return {}
 
 
+ENABLE_COLAB_GPU = os.environ.get("BOX_ENABLE_COLAB_GPU", "0").strip().lower() in ("1", "true", "yes")
+
+
 def build_agent_prompt(plan: dict, radar: dict | None = None) -> str:
     rn = int(plan["run_number"])
     slot = plan["slot"]
@@ -72,11 +75,10 @@ def build_agent_prompt(plan: dict, radar: dict | None = None) -> str:
     g = plan["google_service_target"]
     used = plan.get("used_topics") or []
     fb_summary = (plan.get("user_feedback") or {}).get("summary") or {}
-    gpu_w = g.get("gpu_workload")
-    gpu_block = (
-        f"本期 GPU 实测任务（必跑）：执行 `{gpu_w['command']}`（{gpu_w['title']}，约 {gpu_w['est_cu_per_hr']:.2f} CU/h），跑完核实 Active assignments: 0。"
-        if gpu_w else
-        "本期无额外 Colab GPU 任务。"
+    gpu_w = g.get("gpu_workload") if ENABLE_COLAB_GPU else None
+    gpu_step = (
+        f"第三步：本期 GPU 实测任务（必跑）：执行 `{gpu_w['command']}`（{gpu_w['title']}，约 {gpu_w['est_cu_per_hr']:.2f} CU/h），跑完核实 Active assignments: 0。\n"
+        if gpu_w else ""
     )
     radar = radar or {}
     radar_text = str(radar.get("brief_text") or "").strip()
@@ -123,7 +125,7 @@ def build_agent_prompt(plan: dict, radar: dict | None = None) -> str:
 6. 选题格局与反无聊铁律（最重要）：本产品是「高质感、值得转发给聪明朋友一起看和学习的前沿信息站」。优先从 `aihot.news`（热点/精选）和顶级信源挑选**让人一眼产生好奇心、关乎真实行业变局/新产品/新硬件/商业定价/AI 工作流跃迁或反常识认知**的新闻与知识；**严禁选只有细分论文作者才关心的冷门微观测速、文件压缩解压、底层签名校验、局部误差上界或测试框架补丁**，更严禁拿本系统自身脚本排错当主题。主笔记目标 3,800–6,000 字，含 2–3 个具名真实案例或一手真源数据、清晰对比表与可执行清单。
 7. 首屏「拿来就能用」动作包（强制）：主笔记开头第一个二级标题必须是 `## 拿来就能用（一页动作包）`，直接交付读者明天早上就能复制执行的成品——若是新工具/模型/工作流给可直接复制的 Prompt、CLI 命令或配置片段；若是商业/定价/决策变化给一页 3 步算账或判断清单，并明确写出「适用场景」与「什么情况别用」。同时在末尾 `<!-- box-visual: {{...}} -->` 里补充 `"freshness_badge": "今日一手 · MM-DD"`（或昨日/经典标注）。
 8. 标题与转发钩子铁律（强制，彻底消灭谜语标题）：主标题 `title`、`short_title`（14–26 字）必须**直接点出具体主角、产品、公司或行业事件 + 核心反常识结论或看点**（例如「Meta 随身 AI 硬件拆解：299 美元买的是入口还是鸡肋？」「花旗用 AI 砍掉 30% 外包：企业自研 ROI 怎么算？」），让任何人 **1 秒看懂在讲什么、为什么值得点开、转发给朋友不会一头雾水**；**严禁**「只缺十六页」「箱子一次没掉」「变焦镜头多算十九分钟」这类隐藏主语的谜语式标题。`card_stat` 给简短冲击数字 + 14–32 字出处说明；`share_hook`（45–72 字）采用「反常识冲突/痛点 + 1 组真源硬数字 + 收益钩子」三段式，适合微信直接安利好友。
-9. 单遍收口、全量原生 Studio 与算力红线：`nlm_all_in.py` 与 `colab_gpu_factory.py` 每期各只允许运行 1 次，单轮总耗时控制在 25 分钟以内。**NotebookLM 全部 9 项 Studio 成品必须走主账号原生生成，严禁自制任何低质“编辑兜底版”冒充原生成品**（包括严禁自制 1–3 分钟 TTS 配音冒充双人长播客、严禁 Pillow 拼低清编辑信息图或编辑讲义/简报 PDF/PPTX、严禁拼凑编辑白板/演示假视频、严禁手写 6–15 节点极简导图或 4–8 题极简编辑自测/闪卡）；播客锁定 `deep-dive` / `debate` 双人深度长播客，若当轮个别产物仍在排队，保留入队状态交由 `harvest_nlm_podcasts.py` 自动回捞，绝不用假制品凑数。**严禁在 VPS 本地下载多 GB 模型权重（如 Whisper large-v3 / HF 模型）跑 CPU 推理**；若 Colab GPU 分配失败且已确认 0 残卡，直接轻量兜底并在 `google_service` 如实记录，照常完成上线。封面图默认直连 Google Vertex AI `gemini-nano-banana-2.1` API（`flow_studio.py --run {rn} --skip-video --publish`，不走 Flow 浏览器以免触发风控），自动绘制杂志级 16:9 无字封面。
+9. 单遍收口、全量原生 Studio 与算力红线：`nlm_all_in.py` 每期只允许运行 1 次，单轮总耗时控制在 20 分钟以内。**主产线已解绑 Colab GPU 工厂，严禁调用 `colab_gpu_factory.py` 或任何 Colab GPU 脚本，亦严禁在 VPS 本地下载多 GB 模型权重跑 CPU 推理**。**NotebookLM 全部 9 项 Studio 成品必须走主账号原生生成，严禁自制任何低质“编辑兜底版”冒充原生成品**（包括严禁自制 1–3 分钟 TTS 配音冒充双人长播客、严禁 Pillow 拼低清编辑信息图或编辑讲义/简报 PDF/PPTX、严禁拼凑编辑白板/演示假视频、严禁手写 6–15 节点极简导图或 4–8 题极简编辑自测/闪卡）；播客锁定 `deep-dive` / `debate` 双人深度长播客，若当轮个别产物仍在排队，保留入队状态交由 `harvest_nlm_podcasts.py` 自动回捞，绝不用假制品凑数。封面图默认直连 Google Vertex AI `gemini-nano-banana-2.1` API（`flow_studio.py --run {rn} --skip-video --publish`，不走 Flow 浏览器以免触发风控），自动绘制杂志级 16:9 无字封面。
 
 {fresh_rule}
 {taste_block}{radar_block}
@@ -135,8 +137,7 @@ def build_agent_prompt(plan: dict, radar: dict | None = None) -> str:
   3. 执行 `notebooklm source add-research "<精准中英文查询>" -n <NB_ID> --mode deep --import-all --timeout 900`（若失败自动补 `--mode fast --import-all`）；
   4. 配置严厉审稿人 persona 并 `notebooklm ask -n <NB_ID>` 拷打 3 个最容易翻车的坑；
   5. 运行 `{g['nlm_all_in_cmd']}` 拉满 9/9 Studio 全套成品（导图/信息图/幻灯片/播客/视频/闪卡/自测/报告/数据表）。
-第三步：{gpu_block}
-第四步：**由 Google Vertex AI `gemini-4-neon` 主笔撰写本期文稿与标题（强制）**：
+{gpu_step}主笔与发布步骤：**由 Google Vertex AI `gemini-4-neon` 主笔撰写本期文稿与标题（强制）**：
   1. 先将本期已核实的一手资料摘要、NotebookLM 严厉考官三问与回答、实测数据/对照表、真实可访问链接（含 Google Docs/复测包链接）汇总写入 `r{rn}-work/brief.md`；
   2. 运行 `{sys.executable} {SCRIPT_DIR}/vertex_writer.py write --run {rn} --brief r{rn}-work/brief.md --source <一手资料或NotebookLM问答文件> --out r{rn}-work/body-neon.md --meta-out r{rn}-work/meta-neon.json` 调用 Vertex AI **`gemini-4-neon`** 主笔生成高质感中文正文与 `title`/`short_title`/`for_you_one`/`summary`/`cover_prompt_en`（若 Vertex AI 连续重试仍不可用，须在 `google_service` 如实写明回退原因）；
   3. 核对 `body-neon.md` 中所有数字、链接与一手真源一致（严禁编造），组装写入 `{BOX_FOLDER}/R{rn:02d}-<短主题>.md`（规范 YAML Frontmatter：`title`、`day: {plan['day']}`、`theme`、`summary`、`writer: vertex-gemini-4-neon`、`status: 已投递`、`pipeline: surprise-cloud-2h`、`notebook_id`、`docs_url`、`google_service`、`reusable_workflow`、`tags`），正文末尾附单行 `<!-- box-visual: {{...}} -->` JSON（含 `pillar`、`short_title`、`for_you_one`、`share_hook`、`for_you`、`card_stat`、`kpis`、`chart`、`google_service`、`reusable_workflow`）。
@@ -302,6 +303,7 @@ def main() -> int:
                 "continuous": plan.get("continuous"),
                 "radar_candidates": radar.get("count", 0),
                 "radar_fresh_required": radar.get("fresh_required", False),
+                "colab_gpu_enabled": ENABLE_COLAB_GPU,
                 "prompt_chars": len(prompt),
             }, ensure_ascii=False, indent=2))
             return 0
@@ -312,9 +314,9 @@ def main() -> int:
         rc, out_tail, err_tail = invoke_agent(prompt)
         elapsed = round(time.monotonic() - t0, 1)
 
-        # Post-cycle GPU read-only sweep check (especially important if agent timed out)
+        # Post-cycle GPU read-only sweep check (only when Colab GPU is explicitly enabled)
         gpu_active = None
-        if rc != 0:
+        if rc != 0 and ENABLE_COLAB_GPU:
             try:
                 sw = _run([sys.executable, str(SCRIPT_DIR / "colab_gpu_factory.py"), "sweep"], timeout=60)
                 if sw.returncode == 0 and sw.stdout.strip():
