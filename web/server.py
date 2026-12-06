@@ -929,7 +929,8 @@ class BoxHTTPServer(ThreadingHTTPServer):
 
 def main() -> int:
     PUBLISHED_DIR.mkdir(parents=True, exist_ok=True)
-    threading.Thread(target=rag_routes._get_index, args=(DATA_DIR, PUBLISHED_DIR), daemon=True).start()
+    if os.environ.get("BOX_PRELOAD_RAG", "0").strip().lower() in ("1", "true", "yes"):
+        threading.Thread(target=rag_routes._get_index, args=(DATA_DIR, PUBLISHED_DIR), daemon=True).start()
     server = BoxHTTPServer((HOST, PORT), BoxHandler)
     sys.stderr.write(f"[box] listening on http://{HOST}:{PORT} web={WEB_DIR} data={DATA_DIR}\n")
     try:

@@ -896,38 +896,23 @@ def cmd_record(args: argparse.Namespace) -> int:
             runs.append(entry)
         save_state(state)
         print(f"Recorded run #{args.run} [{args.slot}] {args.topic}")
-        if not getattr(args, "no_master_sync", False):
+        if (
+            not getattr(args, "no_master_sync", False)
+            and os.environ.get("BOX_SYNC_LEGACY_MASTER", "0").strip().lower() in ("1", "true", "yes")
+        ):
             m_res = sync_master_notebook(state, run_numbers=[args.run], auto_label=True)
             print(f"Master notebook sync: added={m_res.get('added')} total_sources={m_res.get('source_count')}")
         fetch_online_feedback(state)
-        dd_script = SCRIPT_DIR / "deep_dive_dispatcher.py"
-        if dd_script.is_file():
-            dd_log = (KIT_DIR / "deep_dive_dispatcher.log").open("ab")
-            subprocess.Popen([sys.executable, str(dd_script)], stdout=dd_log, stderr=subprocess.STDOUT, start_new_session=True)
-        mid_script = SCRIPT_DIR / "midterm_synthesis.py"
-        if mid_script.is_file():
-            subprocess.run([sys.executable, str(mid_script), "build-matrix"], capture_output=True, text=True)
-            mid_meta_p = KIT_DIR / "midterm_synthesis.json"
-            mid_status = ""
-            if mid_meta_p.is_file():
-                try:
-                    mid_status = str(json.loads(mid_meta_p.read_text(encoding="utf-8")).get("status") or "")
-                except Exception:
-                    pass
-            if len(state.get("runs", [])) >= 18 and mid_status not in ("running", "ready"):
-                log_f = (KIT_DIR / "midterm_synthesis.log").open("ab")
-                subprocess.Popen(
-                    [sys.executable, str(mid_script), "run"],
-                    stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True,
-                )
-                print("Triggered Half-Time (#01-#18) cross-episode synthesis in background.")
         anth_script = SCRIPT_DIR / "compile_box_anthology.py"
         max_runs = int(state.get("max_runs", 36))
         continuous = bool(state.get("continuous", False))
         if anth_script.is_file() and len(state.get("runs", [])) >= max_runs:
             if continuous:
-                # Continuous 2h mode: refresh anthology without downshifting or disabling the 2h timer
-                subprocess.Popen([sys.executable, str(anth_script), "build"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                # Throttle full anthology rebuild to at most once every 24h in continuous mode
+                anth_json = KIT_DIR / "box-stage" / "anthology.json"
+                stale = (not anth_json.is_file()) or ((dt.datetime.now(TZ).timestamp() - anth_json.stat().st_mtime) >= 86400)
+                if stale:
+                    subprocess.Popen([sys.executable, str(anth_script), "build"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             else:
                 receipt_p = KIT_DIR / "downshift_receipt.json"
                 if not receipt_p.is_file():

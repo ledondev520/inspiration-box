@@ -121,7 +121,7 @@ def build_agent_prompt(plan: dict, radar: dict | None = None) -> str:
 2. 所有互动 HTML 原型统一白天亮色版（#f6f6f3 背景 / #ffffff 卡片 / #1f4a2c 绿 / 390px 手机优先 / 线性 Icon）。
 3. 严禁重复历史已写主题：{json.dumps(used[-30:], ensure_ascii=False)}。
 4. 用户偏好加权参考：{json.dumps(fb_summary, ensure_ascii=False)}（优先迎合 deep_dive / spark 方向，避开 dismissed）。
-5. 路径约定：主笔记目录 `{BOX_FOLDER}`（子目录 `素材/`、`图卡/`、`音频/`、`视频/`、`题库/`、`原型/`），脚本目录 `{SCRIPT_DIR}`，数据目录 `{KIT_DIR}`。严禁修改 `{SCRIPT_DIR}` 下的既有系统脚本。
+5. 路径约定：主笔记目录 `{BOX_FOLDER}`（子目录 `素材/`、`图卡/`、`音频/`、`视频/`、`题库/`、`原型/`），脚本目录 `{SCRIPT_DIR}`，数据目录 `{KIT_DIR}`。严禁修改 `{SCRIPT_DIR}` 下的既有系统脚本，亦严禁跨目录 `import` 历史 `r*-work` 旧脚本；所有 Drive 归档统一走配置的主盘。
 6. 选题格局与反无聊铁律（最重要）：本产品是「高质感、值得转发给聪明朋友一起看和学习的前沿信息站」。优先从 `aihot.news`（热点/精选）和顶级信源挑选**让人一眼产生好奇心、关乎真实行业变局/新产品/新硬件/商业定价/AI 工作流跃迁或反常识认知**的新闻与知识；**严禁选只有细分论文作者才关心的冷门微观测速、文件压缩解压、底层签名校验、局部误差上界或测试框架补丁**，更严禁拿本系统自身脚本排错当主题。主笔记目标 3,800–6,000 字，含 2–3 个具名真实案例或一手真源数据、清晰对比表与可执行清单。
 7. 首屏「拿来就能用」动作包（强制）：主笔记开头第一个二级标题必须是 `## 拿来就能用（一页动作包）`，直接交付读者明天早上就能复制执行的成品——若是新工具/模型/工作流给可直接复制的 Prompt、CLI 命令或配置片段；若是商业/定价/决策变化给一页 3 步算账或判断清单，并明确写出「适用场景」与「什么情况别用」。同时在末尾 `<!-- box-visual: {{...}} -->` 里补充 `"freshness_badge": "今日一手 · MM-DD"`（或昨日/经典标注）。
 8. 标题与转发钩子铁律（强制，彻底消灭谜语标题）：主标题 `title`、`short_title`（14–26 字）必须**直接点出具体主角、产品、公司或行业事件 + 核心反常识结论或看点**（例如「Meta 随身 AI 硬件拆解：299 美元买的是入口还是鸡肋？」「花旗用 AI 砍掉 30% 外包：企业自研 ROI 怎么算？」），让任何人 **1 秒看懂在讲什么、为什么值得点开、转发给朋友不会一头雾水**；**严禁**「只缺十六页」「箱子一次没掉」「变焦镜头多算十九分钟」这类隐藏主语的谜语式标题。`card_stat` 给简短冲击数字 + 14–32 字出处说明；`share_hook`（45–72 字）采用「反常识冲突/痛点 + 1 组真源硬数字 + 收益钩子」三段式，适合微信直接安利好友。
@@ -177,6 +177,22 @@ def ensure_flow_cover(run_num: int) -> tuple[bool, str]:
         return False, "flow cover timed out after 1800s"
     except Exception as exc:
         return False, str(exc)[:180]
+
+
+def _prune_old_work_dirs(keep: int = 5) -> int:
+    """Keep only the latest N rXX-work scratch directories to prevent VPS disk bloat."""
+    works: list[tuple[int, Path]] = []
+    for p in KIT_DIR.iterdir():
+        if p.is_dir():
+            m = re.match(r"^r(\d+)-work$", p.name)
+            if m:
+                works.append((int(m.group(1)), p))
+    works.sort(key=lambda x: x[0], reverse=True)
+    removed = 0
+    for _, p in works[max(1, keep):]:
+        shutil.rmtree(p, ignore_errors=True)
+        removed += 1
+    return removed
 
 
 def sync_notes_to_drive() -> tuple[bool, str]:
@@ -343,6 +359,7 @@ def main() -> int:
                 harvest_info = {"error": str(exc)[:120]}
 
         ok_sync, sync_msg = sync_notes_to_drive()
+        pruned_work = _prune_old_work_dirs(keep=5)
         _log_event({
             "event": "cycle_end",
             "run": rn,
@@ -354,6 +371,7 @@ def main() -> int:
             "podcast_harvest": harvest_info,
             "notes_drive_sync": ok_sync,
             "sync_msg": sync_msg,
+            "pruned_work_dirs": pruned_work,
             "out_tail": out_tail[-400:],
             "err_tail": err_tail[-400:],
         })
