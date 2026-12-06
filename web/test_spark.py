@@ -104,14 +104,18 @@ def run_tests() -> None:
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     try:
-        # 1. Bundle check: index.html bundles spark.css + spark.js cleanly
+        # 1. Bundle check: index.html splits core bundle.css/bundle.js + async/lazy bundle-extra.* (spark in extra!)
         raw_idx, _, _, _, _ = bundle_routes.render_bundled_index(server.WEB_DIR)
         idx_s = raw_idx.decode("utf-8")
-        assert "bundle.css?v=" in idx_s and "bundle.js?v=" in idx_s, "Bundler failed to collapse spark assets!"
+        assert "bundle.css?v=" in idx_s and "bundle.js?v=" in idx_s, "Bundler failed to collapse core assets!"
+        assert "bundle-extra.css?v=" in idx_s and "bundle-extra.js?v=" in idx_s, "Bundler failed to wire extra lazy assets!"
         assert "spark.css" not in idx_s and "spark.js" not in idx_s, "Unbundled spark assets leaked into index!"
-        css_raw, _, _ = bundle_routes.get_bundle(server.WEB_DIR, "css")
-        js_raw, _, _ = bundle_routes.get_bundle(server.WEB_DIR, "js")
-        assert b"/* === spark.css === */" in css_raw and b"/* === spark.js === */" in js_raw
+        css_core, _, _ = bundle_routes.get_bundle(server.WEB_DIR, "css")
+        js_core, _, _ = bundle_routes.get_bundle(server.WEB_DIR, "js")
+        css_extra, _, _ = bundle_routes.get_bundle(server.WEB_DIR, "css-extra")
+        js_extra, _, _ = bundle_routes.get_bundle(server.WEB_DIR, "js-extra")
+        assert b"/* === spark.css === */" not in css_core and b"/* === spark.js === */" not in js_core
+        assert b"/* === spark.css === */" in css_extra and b"/* === spark.js === */" in js_extra
 
         # 2. Unauthenticated 401 checks on EVERY spark endpoint
         for method, ep, body in [

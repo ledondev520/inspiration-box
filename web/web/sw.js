@@ -8,7 +8,9 @@ const MAX_MEDIA_ITEMS = 180;
 const SHELL_URLS = [
   "./",
   "bundle.css?v=__CSS_VER__",
+  "bundle-extra.css?v=__CSS_EXTRA_VER__",
   "bundle.js?v=__JS_VER__",
+  "bundle-extra.js?v=__JS_EXTRA_VER__",
   "manifest.webmanifest",
   "icon-192.png",
   "icon.svg",
@@ -187,7 +189,7 @@ self.addEventListener("fetch", (ev) => {
   }
 
   // 2. Versioned immutable CSS/JS bundles & static icons: cache-first
-  if ((p.endsWith("/bundle.css") || p.endsWith("/bundle.js")) && url.searchParams.has("v")) {
+  if ((p.endsWith("/bundle.css") || p.endsWith("/bundle.js") || p.endsWith("/bundle-extra.css") || p.endsWith("/bundle-extra.js")) && url.searchParams.has("v")) {
     ev.respondWith(cacheFirstRefresh(req, SHELL_CACHE, { refresh: false }));
     return;
   }

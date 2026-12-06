@@ -7,13 +7,26 @@ import hashlib
 import re
 from http import HTTPStatus
 from pathlib import Path
+from urllib.parse import quote
 
-CSS_BUNDLE_FILES = ("styles.css", "components.css", "triage.css", "gpu-lab.css", "player.css", "spark.css", "radar.css")
-JS_BUNDLE_FILES = (
-    "charts.js", "canvas-viewer.js", "study.js", "triage.js", "gpu-lab.js",
-    "player.js", "slides.js", "detail-helpers.js", "spark.js", "radar.js", "ai-assist.js",
-    "share-poster.js", "offline-detail.js", "app.js",
+CSS_CORE_FILES = ("styles.css", "components.css", "player.css")
+CSS_EXTRA_FILES = ("triage.css", "gpu-lab.css", "spark.css", "radar.css")
+CSS_BUNDLE_FILES = CSS_CORE_FILES + CSS_EXTRA_FILES
+
+JS_CORE_FILES = ("charts.js", "player.js", "detail-helpers.js", "app.js")
+JS_EXTRA_FILES = (
+    "canvas-viewer.js", "study.js", "triage.js", "gpu-lab.js",
+    "slides.js", "spark.js", "radar.js", "ai-assist.js",
+    "share-poster.js", "offline-detail.js",
 )
+JS_BUNDLE_FILES = JS_CORE_FILES + JS_EXTRA_FILES
+
+_BUNDLE_MAP = {
+    "css": CSS_CORE_FILES,
+    "css-extra": CSS_EXTRA_FILES,
+    "js": JS_CORE_FILES,
+    "js-extra": JS_EXTRA_FILES,
+}
 
 _BUNDLE_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], bytes, bytes, str]] = {}
 _INDEX_CACHE: tuple[tuple[str, ...], bytes, bytes, str, str, str] | None = None
@@ -78,19 +91,20 @@ def _minify_js(text: str) -> str:
 
 
 def get_bundle(web_dir: Path, kind: str) -> tuple[bytes, bytes, str]:
-    """Return (raw_bytes, gzip_bytes, short_version_hash) for 'css' or 'js'."""
-    files = CSS_BUNDLE_FILES if kind == "css" else JS_BUNDLE_FILES
+    """Return (raw_bytes, gzip_bytes, short_version_hash) for 'css', 'css-extra', 'js', or 'js-extra'."""
+    files = _BUNDLE_MAP.get(kind, JS_CORE_FILES)
     sig = _sig_files(web_dir, files)
     hit = _BUNDLE_CACHE.get(kind)
     if hit and hit[0] == sig:
         return hit[1], hit[2], hit[3]
+    is_css = kind.startswith("css")
     parts: list[bytes] = []
     for name in files:
         p = web_dir / name
         if p.is_file():
             parts.append(f"/* === {name} === */\n".encode("utf-8"))
             src = p.read_text(encoding="utf-8")
-            mini = _minify_css(src) if kind == "css" else _minify_js(src)
+            mini = _minify_css(src) if is_css else _minify_js(src)
             parts.append(mini.encode("utf-8"))
             parts.append(b"\n")
     raw = b"".join(parts)
@@ -101,13 +115,15 @@ def get_bundle(web_dir: Path, kind: str) -> tuple[bytes, bytes, str]:
 
 
 def render_bundled_index(web_dir: Path) -> tuple[bytes, bytes, str, str, str]:
-    """Rewrite index.html so 4 CSS + 8 JS files collapse into 1 bundle.css + 1 bundle.js."""
+    """Rewrite index.html into core render-blocking bundle.css/bundle.js + async/lazy bundle-extra.*."""
     global _INDEX_CACHE
     idx_path = web_dir / "index.html"
     idx_st = idx_path.stat()
     _, _, css_ver = get_bundle(web_dir, "css")
+    _, _, css_extra_ver = get_bundle(web_dir, "css-extra")
     _, _, js_ver = get_bundle(web_dir, "js")
-    key = (str(idx_st.st_mtime_ns), str(idx_st.st_size), css_ver, js_ver)
+    _, _, js_extra_ver = get_bundle(web_dir, "js-extra")
+    key = (str(idx_st.st_mtime_ns), str(idx_st.st_size), css_ver, css_extra_ver, js_ver, js_extra_ver)
     if _INDEX_CACHE and _INDEX_CACHE[0] == key:
         return _INDEX_CACHE[1], _INDEX_CACHE[2], _INDEX_CACHE[3], _INDEX_CACHE[4], _INDEX_CACHE[5]
 
@@ -123,7 +139,10 @@ def render_bundled_index(web_dir: Path) -> tuple[bytes, bytes, str, str, str]:
         re.MULTILINE,
     )
     html = css_block_re.sub(
-        f'<link rel="stylesheet" href="bundle.css?v={css_ver}">\n  <link rel="preload" as="script" href="bundle.js?v={js_ver}">',
+        f'<link rel="stylesheet" href="bundle.css?v={css_ver}">\n'
+        f'  <link rel="stylesheet" href="bundle-extra.css?v={css_extra_ver}" media="print" onload="this.media=\'all\'" id="sbox-extra-css">\n'
+        f'  <noscript><link rel="stylesheet" href="bundle-extra.css?v={css_extra_ver}"></noscript>\n'
+        f'  <link rel="preload" as="script" href="bundle.js?v={js_ver}">',
         html,
         count=1,
     )
@@ -144,7 +163,11 @@ def render_bundled_index(web_dir: Path) -> tuple[bytes, bytes, str, str, str]:
         r'<script src="app\.js"></script>',
         re.MULTILINE,
     )
-    html = js_block_re.sub(f'<script src="bundle.js?v={js_ver}" defer></script>', html, count=1)
+    html = js_block_re.sub(
+        f'<script src="bundle.js?v={js_ver}" data-extra-js="bundle-extra.js?v={js_extra_ver}" defer></script>',
+        html,
+        count=1,
+    )
 
     raw = html.encode("utf-8")
     gz = gzip.compress(raw, compresslevel=6)
@@ -160,7 +183,9 @@ def render_sw(web_dir: Path) -> tuple[bytes, str] | None:
         return None
     st = sw_path.stat()
     _, _, idx_etag, css_ver, js_ver = render_bundled_index(web_dir)
-    key = (str(st.st_mtime_ns), str(st.st_size), idx_etag, css_ver, js_ver)
+    _, _, css_extra_ver = get_bundle(web_dir, "css-extra")
+    _, _, js_extra_ver = get_bundle(web_dir, "js-extra")
+    key = (str(st.st_mtime_ns), str(st.st_size), idx_etag, css_ver, css_extra_ver, js_ver, js_extra_ver)
     if _SW_CACHE and _SW_CACHE[0] == key:
         return _SW_CACHE[1], _SW_CACHE[2]
     ver = hashlib.sha1("|".join(key).encode("utf-8")).hexdigest()[:10]
@@ -168,7 +193,9 @@ def render_sw(web_dir: Path) -> tuple[bytes, str] | None:
         sw_path.read_text(encoding="utf-8")
         .replace("__SHELL_VER__", ver)
         .replace("__CSS_VER__", css_ver)
+        .replace("__CSS_EXTRA_VER__", css_extra_ver)
         .replace("__JS_VER__", js_ver)
+        .replace("__JS_EXTRA_VER__", js_extra_ver)
     )
     raw = text.encode("utf-8")
     etag = f'W/"sw-{ver}"'
@@ -176,10 +203,18 @@ def render_sw(web_dir: Path) -> tuple[bytes, str] | None:
     return raw, etag
 
 
-def handle_get(handler, path: str, qs: dict, head_only: bool, web_dir: Path) -> bool:
-    """Serve /bundle.css, /bundle.js, /sw.js, and bundled /index.html. Return True if handled."""
-    if path in ("/bundle.css", "/bundle.js"):
-        kind = "css" if path.endswith(".css") else "js"
+_BUNDLE_ROUTE_KINDS = {
+    "/bundle.css": "css",
+    "/bundle-extra.css": "css-extra",
+    "/bundle.js": "js",
+    "/bundle-extra.js": "js-extra",
+}
+
+
+def handle_get(handler, path: str, qs: dict, head_only: bool, web_dir: Path, hero_cover: str = "") -> bool:
+    """Serve /bundle*.css, /bundle*.js, /sw.js, and bundled /index.html. Return True if handled."""
+    if path in _BUNDLE_ROUTE_KINDS:
+        kind = _BUNDLE_ROUTE_KINDS[path]
         raw, gz, ver = get_bundle(web_dir, kind)
         etag = f'W/"{kind}-{ver}"'
         has_ver = bool(qs.get("v"))
@@ -192,7 +227,7 @@ def handle_get(handler, path: str, qs: dict, head_only: bool, web_dir: Path) -> 
             return True
         want_gz = handler.client_wants_gzip(brotli_handled=True) if hasattr(handler, "client_wants_gzip") else ("gzip" in handler.headers.get("Accept-Encoding", "").lower())
         body = gz if want_gz else raw
-        ctype = "text/css; charset=utf-8" if kind == "css" else "application/javascript; charset=utf-8"
+        ctype = "text/css; charset=utf-8" if kind.startswith("css") else "application/javascript; charset=utf-8"
         handler.send_response(HTTPStatus.OK)
         handler.send_header("Content-Type", ctype)
         if want_gz:
@@ -245,7 +280,13 @@ def handle_get(handler, path: str, qs: dict, head_only: bool, web_dir: Path) -> 
             handler.send_header("Vary", "Accept-Encoding")
         handler.send_header("ETag", etag)
         handler.send_header("Cache-Control", "no-cache")
-        handler.send_header("Link", f"<bundle.css?v={css_ver}>; rel=preload; as=style, <bundle.js?v={js_ver}>; rel=preload; as=script")
+        links = [
+            f"<bundle.css?v={css_ver}>; rel=preload; as=style",
+            f"<bundle.js?v={js_ver}>; rel=preload; as=script",
+        ]
+        if hero_cover:
+            links.append(f"<media/{quote(hero_cover)}>; rel=preload; as=image; fetchpriority=high")
+        handler.send_header("Link", ", ".join(links))
         handler.send_header("Content-Length", str(len(body)))
         handler.end_headers()
         if not head_only:

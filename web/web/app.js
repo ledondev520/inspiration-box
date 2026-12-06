@@ -3,10 +3,11 @@
   const H = window.SBoxHelpers;
   const { PILLAR_LABEL, SLOT_ACTION, icon, esc, fmtDur, copyText } = H;
 
-  function cleanArticleMarkdown(md) { return window.SBoxStudy.cleanArticleMarkdown(md); }
-  function renderMarkdown(md) { return window.SBoxStudy.renderMarkdown(md, esc); }
+  function cleanArticleMarkdown(md) { return window.SBoxStudy ? window.SBoxStudy.cleanArticleMarkdown(md) : String(md || ""); }
+  function renderMarkdown(md) { return window.SBoxStudy ? window.SBoxStudy.renderMarkdown(md, esc) : `<pre>${esc(md || "")}</pre>`; }
 
   const CACHE_KEY = "sbox_cache_v1";
+  const CACHE_MAX_ITEMS = 18;
   const state = {
     data: null,
     role: "owner",
@@ -32,7 +33,22 @@
   function saveBoxCache(data) {
     try {
       if (!data || !Array.isArray(data.items)) return;
-      const slim = { role: data.role || "owner", share_enabled: Boolean(data.share_enabled), rss_enabled: Boolean(data.rss_enabled), deep_jobs: data.deep_jobs || {}, meta: data.meta, items: data.items.map(({ markdown, sources, data_table, cost_note, _detailLoaded, _detailPromise, ...rest }) => rest) };
+      const sorted = data.items.slice().sort((a, b) => Number(b.run_number || 0) - Number(a.run_number || 0));
+      const pending = sorted.filter((it) => !((it.feedback && it.feedback.rating) || "")).length;
+      const starred = sorted.filter((it) => ["spark", "deep"].includes((it.feedback && it.feedback.rating) || "")).length;
+      const head = sorted.slice(0, CACHE_MAX_ITEMS).map(({ markdown, sources, data_table, cost_note, _detailLoaded, _detailPromise, ...rest }) => rest);
+      const slim = {
+        role: data.role || "owner",
+        share_enabled: Boolean(data.share_enabled),
+        rss_enabled: Boolean(data.rss_enabled),
+        deep_jobs: data.deep_jobs || {},
+        meta: data.meta,
+        items: head,
+        _partial: sorted.length > head.length,
+        total_count: sorted.length,
+        pending_count: pending,
+        starred_count: starred,
+      };
       localStorage.setItem(CACHE_KEY, JSON.stringify(slim));
     } catch (_) {}
   }
@@ -101,7 +117,7 @@
   if (els.moreBtn) els.moreBtn.addEventListener("click", (ev) => { ev.stopPropagation(); setMoreOpen(els.moreMenu.classList.contains("hidden")); });
   if (els.moreMenu) els.moreMenu.addEventListener("click", () => setMoreOpen(false));
   document.addEventListener("click", (ev) => { if (els.moreMenu && !els.moreMenu.classList.contains("hidden") && !ev.target.closest(".more-wrap")) setMoreOpen(false); });
-  if (els.sparkAddBtn) els.sparkAddBtn.addEventListener("click", () => { if (window.SBoxSpark) window.SBoxSpark.openCaptureSheet(); });
+  if (els.sparkAddBtn) els.sparkAddBtn.addEventListener("click", () => { ensureExtraBundle().then(() => { if (window.SBoxSpark) window.SBoxSpark.openCaptureSheet(); }); });
 
   let toastTimer = null, undoHandler = null;
   function showToast(msg, onUndo) {
@@ -133,9 +149,15 @@
 
   function updateBadges() {
     const all = (state.data && state.data.items) || [];
-    const pending = all.filter((it) => !((it.feedback && it.feedback.rating) || "")).length;
-    const starred = all.filter((it) => ["spark", "deep"].includes((it.feedback && it.feedback.rating) || "")).length;
-    els.topCount.textContent = `${all.length} 期`;
+    const partial = Boolean(state.data && state.data._partial);
+    const total = partial && Number.isFinite(state.data.total_count) ? state.data.total_count : all.length;
+    const pending = partial && Number.isFinite(state.data.pending_count)
+      ? state.data.pending_count
+      : all.filter((it) => !((it.feedback && it.feedback.rating) || "")).length;
+    const starred = partial && Number.isFinite(state.data.starred_count)
+      ? state.data.starred_count
+      : all.filter((it) => ["spark", "deep"].includes((it.feedback && it.feedback.rating) || "")).length;
+    els.topCount.textContent = `${total} 期`;
     els.triageBadge.textContent = String(pending);
     els.triageBadge.classList.toggle("hidden", pending === 0);
     els.starredBadge.textContent = String(starred);
@@ -260,16 +282,26 @@
     const all = ((state.data && state.data.items) || []).slice().sort((a, b) => b.run_number - a.run_number);
     updateBadges();
     const q = state.query.trim();
-    if (!q && state.filter === "aihot" && window.SBoxRadar) {
+    if (!q && state.filter === "aihot") {
       if (els.dailyStripSlot) els.dailyStripSlot.innerHTML = "";
       els.heroSlot.innerHTML = "";
-      window.SBoxRadar.mount(els.feedStream, { role: state.role });
+      if (window.SBoxRadar) {
+        window.SBoxRadar.mount(els.feedStream, { role: state.role });
+      } else {
+        els.feedStream.innerHTML = '<div class="skeleton-block"></div>';
+        ensureExtraBundle().then(() => { if (state.filter === "aihot" && !state.query.trim()) renderFeed(); });
+      }
       return;
     }
-    if (!q && state.filter === "capsules" && window.SBoxSpark) {
+    if (!q && state.filter === "capsules") {
       if (els.dailyStripSlot) els.dailyStripSlot.innerHTML = "";
       els.heroSlot.innerHTML = "";
-      window.SBoxSpark.mountCapsules(els.feedStream);
+      if (window.SBoxSpark) {
+        window.SBoxSpark.mountCapsules(els.feedStream);
+      } else {
+        els.feedStream.innerHTML = '<div class="skeleton-block"></div>';
+        ensureExtraBundle().then(() => { if (state.filter === "capsules" && !state.query.trim()) renderFeed(); });
+      }
       return;
     }
     if (window.SBoxSpark) window.SBoxSpark.stopClipAudio();
@@ -303,11 +335,13 @@
 
     const useHero = !q && state.nav === "gallery" && state.filter === "ALL";
     if (els.dailyStripSlot) {
-      if (useHero && state.role !== "guest" && window.SBoxSpark) {
+      if (useHero && state.role !== "guest") {
         const mountDaily = () => {
-          if (state.nav === "gallery" && state.filter === "ALL" && !state.query.trim() && state.currentRun === null) {
-            window.SBoxSpark.mountDailyStrip(els.dailyStripSlot, false);
-          }
+          ensureExtraBundle().then(() => {
+            if (window.SBoxSpark && state.nav === "gallery" && state.filter === "ALL" && !state.query.trim() && state.currentRun === null) {
+              window.SBoxSpark.mountDailyStrip(els.dailyStripSlot, false);
+            }
+          });
         };
         if ("requestIdleCallback" in window) requestIdleCallback(mountDaily, { timeout: 1200 });
         else setTimeout(mountDaily, 220);
@@ -381,24 +415,34 @@
       if (els.sparkView) els.sparkView.classList.add("hidden");
       els.triageView.classList.remove("hidden");
       if (state.data) {
-        window.SBoxTriage.mount(els.triageView, {
-          items: state.data.items || [],
-          onRate: (item, rating, o) => saveFeedback(item, rating, undefined, o),
-          onOpenDetail: (runNum) => openDetail(runNum, true),
-          onOpenNote: (item) => openNoteSheet(item),
-          onShowStarred: () => setNav("starred"),
-          onAiReview: () => window.SBoxAiAssist && window.SBoxAiAssist.openTriageReviewSheet({ api, showToast, icon, esc }),
-          pillarLabel: (p) => PILLAR_LABEL[p] || "精选",
-          slotLabel: (s) => (SLOT_ACTION[s] && SLOT_ACTION[s].label) || "读物",
-        });
+        if (window.SBoxTriage) {
+          window.SBoxTriage.mount(els.triageView, {
+            items: state.data.items || [],
+            onRate: (item, rating, o) => saveFeedback(item, rating, undefined, o),
+            onOpenDetail: (runNum) => openDetail(runNum, true),
+            onOpenNote: (item) => openNoteSheet(item),
+            onShowStarred: () => setNav("starred"),
+            onAiReview: () => ensureExtraBundle().then(() => window.SBoxAiAssist && window.SBoxAiAssist.openTriageReviewSheet({ api, showToast, icon, esc })),
+            pillarLabel: (p) => PILLAR_LABEL[p] || "精选",
+            slotLabel: (s) => (SLOT_ACTION[s] && SLOT_ACTION[s].label) || "读物",
+          });
+        } else {
+          els.triageView.innerHTML = '<div class="skeleton-block"></div>';
+          ensureExtraBundle().then(() => { if (state.nav === "triage" && state.currentRun === null) setNav("triage", opts); });
+        }
       }
-    } else if (nav === "spark" && els.sparkView && window.SBoxSpark) {
+    } else if (nav === "spark" && els.sparkView) {
       setScrollLock(false);
       els.listView.classList.add("hidden");
       els.triageView.classList.add("hidden");
       els.sparkView.classList.remove("hidden");
       window.scrollTo({ top: 0, behavior: "instant" });
-      window.SBoxSpark.mountSparkView(els.sparkView, opts || {});
+      if (window.SBoxSpark) {
+        window.SBoxSpark.mountSparkView(els.sparkView, opts || {});
+      } else {
+        els.sparkView.innerHTML = '<div class="skeleton-block"></div>';
+        ensureExtraBundle().then(() => { if (state.nav === "spark" && state.currentRun === null) setNav("spark", opts); });
+      }
     } else {
       setScrollLock(false);
       els.triageView.classList.add("hidden");
@@ -438,7 +482,9 @@
     } catch (_) { return null; }
   }
   async function openEpisodeShare(it, focus) {
-    if (!it || !window.SBoxShare) return;
+    if (!it) return;
+    await ensureExtraBundle();
+    if (!window.SBoxShare) return;
     if (it.has_detail && !it._detailLoaded) {
       try { await (it._detailPromise || prefetchDetail(it.run_number)); } catch (_) {}
     }
@@ -502,6 +548,7 @@
     idlePrefetchDone = true;
     const top3 = state.data.items.slice().sort((a, b) => b.run_number - a.run_number).slice(0, 3);
     const run = async () => {
+      ensureExtraBundle();
       for (const it of top3) {
         if (!navigator.onLine) break;
         try { await prefetchDetail(it.run_number); } catch (_) {}
@@ -532,6 +579,13 @@
     els.detailView.classList.remove("hidden");
     els.detailDock.classList.remove("hidden");
     window.scrollTo({ top: 0, behavior: "instant" });
+
+    if (it.has_detail && !it._detailLoaded) prefetchDetail(it.run_number);
+    if (!window.SBoxOfflineDetail || !window.SBoxStudy) {
+      els.detailView.innerHTML = '<div class="skeleton-block"></div>';
+      await ensureExtraBundle();
+      if (seq !== state.detailSeq) return;
+    }
 
     const v = it.visual || {};
     document.title = `${String(v.short_title || it.topic || "第 " + it.run_number + " 期")} - 灵感盒`;
@@ -680,9 +734,14 @@
     if (state.currentRun === null) els.bottomNav.classList.remove("hidden");
   }
 
-  if (window.SBoxSpark) {
+  let extraBundlePromise = null;
+  let sparkInitialized = false;
+  function initSparkModule() {
+    if (sparkInitialized || !window.SBoxSpark) return;
+    sparkInitialized = true;
     window.SBoxSpark.configure({
       api,
+      isGuest: state.role === "guest",
       onOpenDetail: (rn) => openDetail(rn, true),
       onGoSpark: (o) => setNav("spark", o),
       onToast: showToast,
@@ -694,6 +753,31 @@
     });
     window.SBoxSpark.bindCaptureSheet();
   }
+  function ensureExtraBundle() {
+    const extraCss = document.getElementById("sbox-extra-css");
+    if (extraCss && extraCss.media !== "all") extraCss.media = "all";
+    if (window.SBoxSpark && window.SBoxOfflineDetail && window.SBoxStudy) {
+      initSparkModule();
+      return Promise.resolve(true);
+    }
+    if (extraBundlePromise) return extraBundlePromise;
+    const coreTag = document.querySelector("script[data-extra-js]");
+    const extraSrc = coreTag ? coreTag.getAttribute("data-extra-js") : "";
+    if (!extraSrc) {
+      initSparkModule();
+      return Promise.resolve(true);
+    }
+    extraBundlePromise = new Promise((resolve) => {
+      const s = document.createElement("script");
+      s.src = extraSrc;
+      s.async = true;
+      s.onload = () => { initSparkModule(); resolve(true); };
+      s.onerror = () => { extraBundlePromise = null; resolve(false); };
+      document.head.appendChild(s);
+    });
+    return extraBundlePromise;
+  }
+  initSparkModule();
 
   function applyBoxData(data, opts) {
     state.data = data;
@@ -734,7 +818,7 @@
       const data = await res.json();
       const prevSig = state.data && state.data.meta ? `${state.data.meta.updated_at}:${(state.data.items || []).length}` : "";
       const nextSig = data && data.meta ? `${data.meta.updated_at}:${(data.items || []).length}` : "";
-      if (!state.data || prevSig !== nextSig || quiet) applyBoxData(data);
+      if (!state.data || state.data._partial || prevSig !== nextSig || quiet) applyBoxData(data);
       else saveBoxCache(data);
       if (quiet) showToast(`已同步，共 ${(state.data.items || []).length} 期`);
     } catch (err) {
@@ -899,7 +983,10 @@
   els.feedStream.addEventListener("click", handleGalleryClick);
   function handlePrefetch(ev) {
     const card = ev.target.closest("[data-run]");
-    if (card) prefetchDetail(Number(card.dataset.run));
+    if (card) {
+      ensureExtraBundle();
+      prefetchDetail(Number(card.dataset.run));
+    }
   }
   els.heroSlot.addEventListener("pointerenter", handlePrefetch, true);
   els.feedStream.addEventListener("pointerenter", handlePrefetch, true);

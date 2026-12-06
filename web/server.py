@@ -236,6 +236,30 @@ def _get_manifest_state() -> dict:
     return _build_manifest_state(empty, 0, 0)
 
 
+def latest_hero_cover(role: str | None) -> str:
+    """Return latest visible episode cover filename for authenticated Link: preload (never for unauth)."""
+    if not role:
+        return ""
+    st = _get_manifest_state()
+    items = st.get("slim_items") or []
+    if not items:
+        return ""
+    fb_items = read_feedback().get("items", {})
+    best_rn = -1
+    best_cov = ""
+    for it in items:
+        rn = int(it.get("run_number") or 0)
+        if rn <= best_rn:
+            continue
+        if (fb_items.get(str(rn)) or {}).get("rating") == "dismiss":
+            continue
+        cov = str(it.get("cover") or "").strip()
+        if cov:
+            best_rn = rn
+            best_cov = cov
+    return best_cov
+
+
 def load_manifest() -> dict:
     return _get_manifest_state()["data"]
 
@@ -798,7 +822,8 @@ class BoxHandler(BaseHTTPRequestHandler):
         if spark_routes.handle_get(self, path, qs, DATA_DIR, PUBLISHED_DIR, load_manifest, read_feedback, sync_token=SYNC_TOKEN):
             return
 
-        if bundle_routes.handle_get(self, path, qs, head_only, WEB_DIR):
+        _hero_cov = latest_hero_cover(self.auth_role()) if path in ("", "/", "/index.html") else ""
+        if bundle_routes.handle_get(self, path, qs, head_only, WEB_DIR, hero_cover=_hero_cov):
             return
 
         # Frontend static shell fallback (individual assets & icons; never serve raw .json from public WEB_DIR).
@@ -808,7 +833,7 @@ class BoxHandler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "not_found"})
             return
         if not static_path:
-            if bundle_routes.handle_get(self, "/index.html", qs, head_only, WEB_DIR):
+            if bundle_routes.handle_get(self, "/index.html", qs, head_only, WEB_DIR, hero_cover=latest_hero_cover(self.auth_role())):
                 return
             static_path = WEB_DIR / "index.html"
         if static_path.name == "index.html":
