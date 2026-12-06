@@ -11,7 +11,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_HERE = Path(__file__).resolve().parent
+for _cand in (_HERE, _HERE / "archive", _HERE.parent / "colab"):
+    if _cand.is_dir() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
 import colab_obsidian_starmap as sm  # type: ignore
 
 DEFAULT_VAULT = sm.DEFAULT_VAULT
