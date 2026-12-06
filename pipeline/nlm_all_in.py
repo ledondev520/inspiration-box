@@ -319,10 +319,15 @@ def main() -> int:
     else:
         results["artifacts"]["mind_map"] = ensure_mindmap_canvas(nb_id, tag, slug)
 
-    # Check live 5-hour Studio window so heavy slide/video jobs never starve core native podcast
+    # Check live 5-hour Studio window using real per-action costs so Ultra 20x (~0.5%/item) runs full 9/9
+    # while low-quota accounts still reserve native podcast first.
     rem_5h = 100.0
-    audio_cost_pct = 40.0
+    audio_cost_pct = 1.0
+    slides_cost_pct = 1.0
+    video_cost_pct = 1.0
     audio_has_imm = True
+    slides_has_imm = True
+    video_has_imm = True
     audio_deferred_rem = 0
     try:
         rc_q, out_q, _ = run_cmd(["notebooklm", "usage", "--json"], timeout=25)
@@ -332,28 +337,42 @@ def main() -> int:
                 if isinstance(w, dict) and w.get("kind") == "five_hour" and w.get("remaining_percent") is not None:
                     rem_5h = float(w["remaining_percent"])
                     break
+            vid_kind = "shorts_video" if prof["video_mode"] == "short" else "video_overview"
             for act in (ud.get("actions") or []):
-                if isinstance(act, dict) and act.get("kind") == "audio_overview":
-                    if act.get("estimated_cost_percent"):
-                        audio_cost_pct = max(25.0, float(act["estimated_cost_percent"]))
+                if not isinstance(act, dict):
+                    continue
+                ak = act.get("kind")
+                if ak == "audio_overview":
+                    if act.get("estimated_cost_percent") is not None:
+                        audio_cost_pct = float(act["estimated_cost_percent"])
                     if act.get("has_sufficient_quota") is not None:
                         audio_has_imm = bool(act["has_sufficient_quota"])
                     audio_deferred_rem = int(act.get("remaining_deferred_artifact_generations") or 0)
-                    break
+                elif ak == "slides":
+                    if act.get("estimated_cost_percent") is not None:
+                        slides_cost_pct = float(act["estimated_cost_percent"])
+                    if act.get("has_sufficient_quota") is not None:
+                        slides_has_imm = bool(act["has_sufficient_quota"])
+                elif ak == vid_kind:
+                    if act.get("estimated_cost_percent") is not None:
+                        video_cost_pct = float(act["estimated_cost_percent"])
+                    if act.get("has_sufficient_quota") is not None:
+                        video_has_imm = bool(act["has_sufficient_quota"])
     except Exception:
         pass
-    # Reserve native podcast quota first; avoid launching BOTH slides (~47%) and video (~41%) in the same run
     rem_after_audio = rem_5h - (0.0 if ("audio" in existing or not audio_has_imm) else audio_cost_pct)
-    allow_video = (args.run % 2 == 1) and (rem_after_audio >= 45.0)
-    allow_slides = (not allow_video) and (rem_after_audio >= 50.0)
+    allow_video = video_has_imm and (rem_after_audio >= video_cost_pct + 2.0)
+    rem_after_vid = rem_after_audio - (video_cost_pct if allow_video else 0.0)
+    allow_slides = slides_has_imm and (rem_after_vid >= slides_cost_pct + 2.0)
     use_audio_later = (not audio_has_imm) and (audio_deferred_rem > 0)
     results["quota_guard"] = {
-        "five_hour_remaining_pct": round(rem_5h, 1),
-        "audio_reserved_pct": round(audio_cost_pct, 1),
+        "five_hour_remaining_pct": round(rem_5h, 2),
+        "audio_cost_pct": round(audio_cost_pct, 3),
+        "slides_cost_pct": round(slides_cost_pct, 3),
+        "video_cost_pct": round(video_cost_pct, 3),
         "audio_has_immediate": audio_has_imm,
         "audio_deferred_remaining": audio_deferred_rem,
         "audio_use_later": use_audio_later,
-        "rem_after_audio_pct": round(rem_after_audio, 1),
         "allow_slides": allow_slides,
         "allow_video": allow_video,
     }

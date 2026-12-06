@@ -151,7 +151,14 @@ def archive_editorial_fallbacks(run_num: int, keep_path: Path) -> list[str]:
     return archived
 
 
-def harvest_completed_audio(run_num: int, nb_id: str, aid: str, title: str, prev_dur: int) -> dict[str, Any]:
+LEGACY_PROFILE = os.environ.get("BOX_NLM_LEGACY_PROFILE", "").strip()
+
+
+def _nlm_cmd(base_args: list[str], profile: str = "") -> list[str]:
+    return ["notebooklm", "-p", profile, *base_args] if profile else ["notebooklm", *base_args]
+
+
+def harvest_completed_audio(run_num: int, nb_id: str, aid: str, title: str, prev_dur: int, profile: str = "") -> dict[str, Any]:
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
     slug = sanitize_slug(title)
     out_mp3 = AUDIO_DIR / f"R{run_num:02d}-{slug}-nlm-播客.mp3"
@@ -164,7 +171,7 @@ def harvest_completed_audio(run_num: int, nb_id: str, aid: str, title: str, prev
     tmp_mp3 = out_mp3.with_suffix(".tmp.mp3")
     try:
         rc, out, err = run_cmd(
-            ["notebooklm", "download", "audio", "-n", nb_id, "-a", aid, "--force", str(raw_p)],
+            _nlm_cmd(["download", "audio", "-n", nb_id, "-a", aid, "--force", str(raw_p)], profile),
             timeout=240,
         )
         if rc != 0 or not raw_p.is_file() or raw_p.stat().st_size < 20_000:
@@ -229,7 +236,12 @@ def run_harvest(
         if not nb_id:
             continue
         prev_dur = int((it.get("audio") or {}).get("duration_sec") or 0) if isinstance(it.get("audio"), dict) else 0
-        rc, out, err = run_cmd(["notebooklm", "artifact", "list", "-n", nb_id, "--json"], timeout=35)
+        used_prof = ""
+        rc, out, err = run_cmd(_nlm_cmd(["artifact", "list", "-n", nb_id, "--json"]), timeout=35)
+        if rc != 0 and LEGACY_PROFILE:
+            rc2, out2, err2 = run_cmd(_nlm_cmd(["artifact", "list", "-n", nb_id, "--json"], LEGACY_PROFILE), timeout=35)
+            if rc2 == 0:
+                rc, out, err, used_prof = rc2, out2, err2, LEGACY_PROFILE
         if rc != 0:
             errors.append({"run": rn, "error": (err or out or f"rc={rc}")[:160]})
             continue
@@ -243,16 +255,16 @@ def run_harvest(
             aid = str(best.get("id") or "")
             title = str(best.get("title") or it.get("topic") or f"R{rn:02d}")
             if dry_run:
-                harvested.append({"dry_run": True, "run": rn, "artifact_id": aid, "title": title, "prev_dur_sec": prev_dur})
+                harvested.append({"dry_run": True, "run": rn, "profile": used_prof or "active", "artifact_id": aid, "title": title, "prev_dur_sec": prev_dur})
             else:
-                res = harvest_completed_audio(rn, nb_id, aid, title, prev_dur)
+                res = harvest_completed_audio(rn, nb_id, aid, title, prev_dur, profile=used_prof)
                 if res.get("ok"):
                     harvested.append(res)
                 else:
                     errors.append(res)
         elif in_prog:
             already_pending.append(rn)
-        else:
+        elif not used_prof:
             missing_pool.append((rn, nb_id, str(it.get("topic") or "")))
 
     # Optional gentle queue-fill for missing recent episodes (uses --later deferred slots when immediate quota is low)
