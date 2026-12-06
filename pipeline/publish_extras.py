@@ -231,7 +231,11 @@ def _score_poster_frame(path: Path) -> float:
 
 
 def ensure_poster_webp(video_path: Path, poster_path: Path, seek: str = "2.5", duration_sec: int = 0) -> Path | None:
-    if poster_path.is_file() and poster_path.stat().st_size > 1024:
+    if (
+        poster_path.is_file()
+        and poster_path.stat().st_size > 1024
+        and (not video_path.is_file() or poster_path.stat().st_mtime >= video_path.stat().st_mtime)
+    ):
         return poster_path
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not video_path.is_file():
@@ -641,11 +645,10 @@ def offload_to_drive(stage_dir: Path, media_dir: Path, cold_names: list[str], dr
             [
                 rclone_bin, "copy", str(media_dir), drive_remote,
                 "--files-from", str(files_list),
-                "--ignore-existing",
                 "--transfers", "6", "--checkers", "12",
                 "--fast-list", "--contimeout", "15s", "--timeout", "45s", "--retries", "1",
             ],
-            capture_output=True, text=True, timeout=180,
+            capture_output=True, text=True, timeout=300,
         )
         if res.returncode != 0:
             sys.stderr.write(f"[publish] rclone cold offload failed (keeping files hot): {res.stderr[:240]}\n")
@@ -716,6 +719,12 @@ def prune_aged_vault_cold_files(box_folder: Path, video_cache_dir: Path, cold: d
                 if up_dt.tzinfo is None:
                     up_dt = up_dt.replace(tzinfo=tz)
                 if (now - up_dt).total_seconds() < min_age_hours * 3600:
+                    continue
+                st = p.stat()
+                if (now.timestamp() - st.st_mtime) < min_age_hours * 3600:
+                    continue
+                rec_sz = int(rec.get("size_bytes") or 0)
+                if rec_sz <= 0 or rec_sz != st.st_size:
                     continue
             except Exception:
                 continue

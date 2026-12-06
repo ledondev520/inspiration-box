@@ -650,7 +650,11 @@ def build_stage() -> dict:
                 "duration_sec": dur_sec,
                 "drive_url": drive_video,
             }
-            cold_updates[video_out_name] = dict(item["video"])
+            staged_vid = media_dir / video_out_name
+            cold_updates[video_out_name] = {
+                **item["video"],
+                "size_bytes": staged_vid.stat().st_size if staged_vid.is_file() else video_path.stat().st_size,
+            }
         elif isinstance(cold_index.get(video_out_name), dict):
             cv = dict(cold_index[video_out_name])
             poster_name = str(cv.get("poster") or "")
@@ -709,7 +713,11 @@ def build_stage() -> dict:
             copy_if_changed(pdfp, media_dir / pdf_out_name)
             wanted_media.add(pdf_out_name)
             item["pdf"] = {"file": pdf_out_name, "name": pdfp.name}
-            cold_updates[pdf_out_name] = dict(item["pdf"])
+            staged_pdf = media_dir / pdf_out_name
+            cold_updates[pdf_out_name] = {
+                **item["pdf"],
+                "size_bytes": staged_pdf.stat().st_size if staged_pdf.is_file() else pdfp.stat().st_size,
+            }
         elif isinstance(cold_index.get(pdf_out_name), dict):
             cpdf = cold_index[pdf_out_name]
             item["pdf"] = {"file": pdf_out_name, "name": str(cpdf.get("name") or pdf_out_name)}
@@ -721,7 +729,11 @@ def build_stage() -> dict:
             copy_if_changed(pptxp, media_dir / pptx_out_name)
             wanted_media.add(pptx_out_name)
             item["pptx"] = {"file": pptx_out_name, "name": pptxp.name}
-            cold_updates[pptx_out_name] = dict(item["pptx"])
+            staged_pptx = media_dir / pptx_out_name
+            cold_updates[pptx_out_name] = {
+                **item["pptx"],
+                "size_bytes": staged_pptx.stat().st_size if staged_pptx.is_file() else pptxp.stat().st_size,
+            }
         elif isinstance(cold_index.get(pptx_out_name), dict):
             cpptx = cold_index[pptx_out_name]
             item["pptx"] = {"file": pptx_out_name, "name": str(cpptx.get("name") or pptx_out_name)}
@@ -919,20 +931,48 @@ def sync_to_vps(force: bool = False) -> None:
             if OFFLOAD_COLD:
                 cold_names = _select_cold_media(STAGE_DIR, KEEP_HOT_MP3_RUNS)
                 cur_cold = load_cold_index()
-                already_cold = [n for n in cold_names if n in cur_cold]
-                need_upload = [n for n in cold_names if n not in cur_cold]
-                uploaded_ok = (not need_upload) or _offload_to_drive(STAGE_DIR / "media", need_upload)
+                staged_meta = _read_json_safe(STAGE_DIR / ".cold_staged_meta.json") or {}
+                media_dir_stage = STAGE_DIR / "media"
+                already_cold: list[str] = []
+                need_upload: list[str] = []
+                for n in cold_names:
+                    rec = cur_cold.get(n)
+                    sp = media_dir_stage / n
+                    local_sz = sp.stat().st_size if sp.is_file() else 0
+                    sm = staged_meta.get(n) if isinstance(staged_meta.get(n), dict) else {}
+                    if not isinstance(rec, dict):
+                        need_upload.append(n)
+                        continue
+                    rec_sz = int(rec.get("size_bytes") or 0)
+                    changed = (
+                        (local_sz > 0 and rec_sz != local_sz)
+                        or (sm.get("name") and rec.get("name") and sm.get("name") != rec.get("name"))
+                        or (sm.get("duration_sec") and rec.get("duration_sec") and int(sm["duration_sec"]) != int(rec["duration_sec"]))
+                    )
+                    if changed:
+                        need_upload.append(n)
+                    else:
+                        already_cold.append(n)
+                uploaded_ok = (not need_upload) or _offload_to_drive(media_dir_stage, need_upload)
                 offloaded_names = list(cold_names) if uploaded_ok else list(already_cold)
                 if offloaded_names:
-                    staged_meta = _read_json_safe(STAGE_DIR / ".cold_staged_meta.json") or {}
                     if uploaded_ok and need_upload:
-                        _merge_cold_index({
-                            n: (staged_meta.get(n) if isinstance(staged_meta.get(n), dict) else {"file": n})
-                            for n in need_upload
-                        })
+                        merged = {}
+                        for n in need_upload:
+                            meta = dict(staged_meta.get(n)) if isinstance(staged_meta.get(n), dict) else {"file": n}
+                            sp = media_dir_stage / n
+                            if sp.is_file():
+                                meta["size_bytes"] = sp.stat().st_size
+                            merged[n] = meta
+                        _merge_cold_index(merged)
+                        if LOCAL_PUBLISH:
+                            cold_cache_dir = Path(os.environ.get("BOX_COLD_CACHE_DIR", "/var/lib/surprise-box/cold-cache"))
+                            if cold_cache_dir.is_dir():
+                                for n in need_upload:
+                                    (cold_cache_dir / n).unlink(missing_ok=True)
                     exclude_file.write_text("\n".join(f"media/{name}" for name in offloaded_names) + "\n", encoding="utf-8")
                     exclude_args = ["--exclude-from", str(exclude_file)]
-                    sys.stderr.write(f"[publish] offloaded {len(offloaded_names)} heavy files to {DRIVE_MEDIA_REMOTE}\n")
+                    sys.stderr.write(f"[publish] offloaded {len(offloaded_names)} heavy files ({len(need_upload)} uploaded/updated) to {DRIVE_MEDIA_REMOTE}\n")
             dest = f"{REMOTE_DIR}/" if LOCAL_PUBLISH else f"{REMOTE_HOST}:{REMOTE_DIR}/"
             if LOCAL_PUBLISH:
                 Path(REMOTE_DIR).mkdir(parents=True, exist_ok=True)
