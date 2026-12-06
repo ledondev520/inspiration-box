@@ -55,8 +55,9 @@ REMOTE_DIR = os.environ.get("SBOX_REMOTE_DIR", "/var/lib/surprise-box/published"
 LOCAL_PUBLISH = os.environ.get("SBOX_LOCAL_PUBLISH", "").strip().lower() in ("1", "true", "yes")
 OFFLOAD_COLD = os.environ.get("SBOX_OFFLOAD_COLD", "1").strip().lower() not in ("0", "false", "no")
 KEEP_HOT_MP3_RUNS = int(os.environ.get("SBOX_KEEP_HOT_MP3_RUNS", "30"))
+KEEP_HOT_VIDEO_RUNS = int(os.environ.get("SBOX_KEEP_HOT_VIDEO_RUNS", "3"))
 DRIVE_MEDIA_REMOTE = os.environ.get("SBOX_DRIVE_MEDIA_REMOTE", "gdrive:ai-workspace/surprise-box-media").strip().rstrip("/")
-COLD_ALWAYS_EXTS = frozenset({".mp4", ".pptx", ".pdf"})
+COLD_ALWAYS_EXTS = frozenset({".pptx", ".pdf"})
 
 META_PREFIXES = (
     "关联看板", "所属主题", "配套", "播客原声", "云端归档", "思维导图画布", "采集时间",
@@ -876,17 +877,19 @@ def build_stage() -> dict:
 
 
 def _select_cold_media(stage_dir: Path, keep_hot_runs: int) -> list[str]:
-    """Return media filenames to offload to 30 TB Drive (all .mp4/.pptx/.pdf + older .mp3 beyond keep_hot_runs)."""
+    """Return media filenames to offload to 30 TB Drive (.pptx/.pdf, older .mp4 beyond KEEP_HOT_VIDEO_RUNS, older .mp3)."""
     media_dir = stage_dir / "media"
     if not media_dir.is_dir():
         return []
     mpath = stage_dir / "manifest.json"
     hot_runs: set[int] = set()
+    hot_vid_runs: set[int] = set()
     if mpath.is_file():
         try:
             items = json.loads(mpath.read_text(encoding="utf-8")).get("items") or []
             rns = sorted({int(it.get("run_number", 0) or 0) for it in items if int(it.get("run_number", 0) or 0) > 0}, reverse=True)
             hot_runs = set(rns[: max(1, keep_hot_runs)])
+            hot_vid_runs = set(rns[: max(0, KEEP_HOT_VIDEO_RUNS)])
         except Exception:
             pass
     cold: list[str] = []
@@ -897,10 +900,12 @@ def _select_cold_media(stage_dir: Path, keep_hot_runs: int) -> list[str]:
         if ext in COLD_ALWAYS_EXTS:
             cold.append(p.name)
             continue
-        if ext in (".mp3", ".m4a"):
-            m = re.match(r"^r(\d{2,4})-", p.name, re.IGNORECASE)
-            if m and hot_runs and int(m.group(1)) not in hot_runs:
+        m = re.match(r"^r(\d{2,4})-", p.name, re.IGNORECASE)
+        if ext == ".mp4":
+            if not (m and hot_vid_runs and int(m.group(1)) in hot_vid_runs):
                 cold.append(p.name)
+        elif ext in (".mp3", ".m4a") and m and hot_runs and int(m.group(1)) not in hot_runs:
+            cold.append(p.name)
     return cold
 
 

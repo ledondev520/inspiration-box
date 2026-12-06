@@ -141,11 +141,14 @@ def _render_pdf_to_cache(pdf_path: Path, run_num: int, cache_dir: Path) -> list[
 
 
 def stage_image_fast(src: Path, media_dir: Path, stem: str, copy_if_changed) -> str:
-    """Convert >40KB PNG/JPEG images to fast mobile WebP (1280px max) on macOS or Linux while leaving sources untouched."""
+    """Convert >40KB PNG/JPEG images to fast mobile WebP (720px covers, 1280px detail art) while leaving sources untouched."""
     cwebp = shutil.which("cwebp")
     sips = shutil.which("sips")
     ffmpeg = shutil.which("ffmpeg")
     st = src.stat()
+    is_cover = "-flow-img-" in stem
+    max_px = 720 if is_cover else 1280
+    q_val = "76" if is_cover else "80"
     if (cwebp or ffmpeg) and st.st_size > 40_000 and src.suffix.lower() in (".png", ".jpg", ".jpeg"):
         out_name = f"{stem}.webp"
         dst = media_dir / out_name
@@ -157,29 +160,29 @@ def stage_image_fast(src: Path, media_dir: Path, stem: str, copy_if_changed) -> 
             inp = src
             if sips and st.st_size > 180_000:
                 resized = Path(td) / "res.png"
-                r_s = subprocess.run([sips, "-Z", "1280", str(src), "--out", str(resized)], capture_output=True, timeout=30)
+                r_s = subprocess.run([sips, "-Z", str(max_px), str(src), "--out", str(resized)], capture_output=True, timeout=30)
                 if r_s.returncode == 0 and resized.is_file():
                     inp = resized
             tmp_w = dst.with_suffix(".tmp.webp")
             if cwebp:
-                cmd_w = [cwebp, "-quiet", "-q", "80", "-m", "4", str(inp), "-o", str(tmp_w)]
+                cmd_w = [cwebp, "-quiet", "-q", q_val, "-m", "4", str(inp), "-o", str(tmp_w)]
                 if not sips and st.st_size > 180_000:
-                    resize_args = ["-resize", "1280", "0"]
+                    resize_args = ["-resize", str(max_px), "0"]
                     try:
                         from PIL import Image  # type: ignore
                         with Image.open(inp) as im_sz:
                             iw, ih = im_sz.size
-                        if max(iw, ih) <= 1280:
+                        if max(iw, ih) <= max_px:
                             resize_args = []
                         elif ih > iw:
-                            resize_args = ["-resize", "0", "1280"]
+                            resize_args = ["-resize", "0", str(max_px)]
                     except Exception:
                         pass
-                    cmd_w = [cwebp, "-quiet", "-q", "80", "-m", "4", *resize_args, str(inp), "-o", str(tmp_w)]
+                    cmd_w = [cwebp, "-quiet", "-q", q_val, "-m", "4", *resize_args, str(inp), "-o", str(tmp_w)]
                 r_w = subprocess.run(cmd_w, capture_output=True, timeout=45)
             else:
                 r_w = subprocess.run(
-                    [ffmpeg, "-y", "-v", "error", "-i", str(inp), "-vf", "scale='if(gte(iw,ih),min(1280,iw),-2)':'if(gt(ih,iw),min(1280,ih),-2)'", "-c:v", "libwebp", "-quality", "80", str(tmp_w)],
+                    [ffmpeg, "-y", "-v", "error", "-i", str(inp), "-vf", f"scale='if(gte(iw,ih),min({max_px},iw),-2)':'if(gt(ih,iw),min({max_px},ih),-2)'", "-c:v", "libwebp", "-quality", q_val, str(tmp_w)],
                     capture_output=True, timeout=45,
                 )
             if r_w.returncode == 0 and tmp_w.is_file() and tmp_w.stat().st_size > 1024:

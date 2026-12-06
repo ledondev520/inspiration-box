@@ -60,7 +60,11 @@ _BOX_RESP_CACHE: dict[str, bytes] = {}
 _ITEM_RESP_CACHE: dict[str, bytes] = {}
 _GZIP_CACHE: dict[tuple[str, int, int], bytes] = {}
 _INDEX_HTML_CACHE: tuple[tuple[tuple[str, int], ...], bytes, str] | None = None
-DETAIL_ONLY_KEYS = ("markdown", "sources", "data_table", "cost_note", "slides", "audio_clips", "shorts", "images", "flow_media")
+DETAIL_ONLY_KEYS = (
+    "markdown", "sources", "data_table", "cost_note", "slides", "audio_clips",
+    "shorts", "images", "flow_media", "reusable_workflow", "docs_url", "note_path", "notebook",
+)
+SLIM_VISUAL_KEYS = ("pillar", "short_title", "for_you_one", "share_hook", "freshness_badge")
 VERSIONED_ASSETS = (
     "styles.css", "components.css", "triage.css", "gpu-lab.css", "player.css", "spark.css", "radar.css",
     "charts.js", "canvas-viewer.js", "study.js", "triage.js", "gpu-lab.js",
@@ -185,6 +189,12 @@ def _build_manifest_state(data: dict, mtime_ns: int, size: int) -> dict:
         rn = int(item.get("run_number", 0) or 0)
         by_run[rn] = item
         slim = {k: v for k, v in item.items() if k not in DETAIL_ONLY_KEYS}
+        if isinstance(slim.get("visual"), dict):
+            vis = slim["visual"]
+            slim_vis = {k: vis[k] for k in SLIM_VISUAL_KEYS if k in vis}
+            if not slim.get("cover") and "card_stat" in vis:
+                slim_vis["card_stat"] = vis["card_stat"]
+            slim["visual"] = slim_vis
         slim["has_detail"] = True
         if item.get("shorts"):
             slim["shorts_count"] = len(item["shorts"])
@@ -246,7 +256,7 @@ def _deep_jobs_mtime_ns() -> int:
 
 def box_etag(slim: bool = True, role: str = "owner") -> str:
     st = _get_manifest_state()
-    return f'W/"box-{role}-{st["mtime_ns"]:x}-{st["size"]:x}-{_feedback_mtime_ns():x}-{_deep_jobs_mtime_ns():x}-{1 if slim else 0}"'
+    return f'W/"box2-{role}-{st["mtime_ns"]:x}-{st["size"]:x}-{_feedback_mtime_ns():x}-{_deep_jobs_mtime_ns():x}-{1 if slim else 0}"'
 
 
 def _redact_guest_item(item: dict) -> dict:
@@ -307,7 +317,7 @@ def load_item_detail(run_number: int, role: str = "owner") -> tuple[dict, str] |
         fb_entry = read_feedback().get("items", {}).get(str(run_number), {})
         if fb_entry.get("rating") == "dismiss":
             return None
-    etag = f'W/"item2-{role}-{run_number}-{st["mtime_ns"]:x}-{st["size"]:x}"'
+    etag = f'W/"item3-{role}-{run_number}-{st["mtime_ns"]:x}-{st["size"]:x}"'
     raw_sources = item.get("sources") or []
     sources_stub = [{"index": i, "title": s.get("title", ""), "lazy": True} for i, s in enumerate(raw_sources) if isinstance(s, dict)]
     flow = item.get("flow_media")
@@ -328,6 +338,10 @@ def load_item_detail(run_number: int, role: str = "owner") -> tuple[dict, str] |
             "shorts": item.get("shorts") or [],
             "images": item.get("images") or [],
             "flow_media": flow,
+            "visual": item.get("visual"),
+            "reusable_workflow": item.get("reusable_workflow", ""),
+            "docs_url": "" if role == "guest" else item.get("docs_url", ""),
+            "notebook": None if role == "guest" else item.get("notebook"),
             "cost_note": "" if role == "guest" else item.get("cost_note", ""),
         },
         etag,
@@ -748,12 +762,12 @@ class BoxHandler(BaseHTTPRequestHandler):
                 ctype, _ = mimetypes.guess_type(str(fpath))
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", ctype or "application/octet-stream")
-                self.send_header("Cache-Control", "private, max-age=86400")
+                self.send_header("Cache-Control", "private, max-age=86400, stale-while-revalidate=604800")
                 self.send_header("X-Accel-Redirect", f"{ACCEL_PREFIX.rstrip('/')}/{quote(fpath.name)}")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            self.serve_file(fpath, cache_control="private, max-age=86400", head_only=head_only)
+            self.serve_file(fpath, cache_control="private, max-age=86400, stale-while-revalidate=604800", head_only=head_only)
             return
 
         if rss_routes.handle_get(

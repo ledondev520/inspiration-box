@@ -303,13 +303,57 @@
 
     const useHero = !q && state.nav === "gallery" && state.filter === "ALL";
     if (els.dailyStripSlot) {
-      if (useHero && state.role !== "guest" && window.SBoxSpark) window.SBoxSpark.mountDailyStrip(els.dailyStripSlot, false);
-      else els.dailyStripSlot.innerHTML = "";
+      if (useHero && state.role !== "guest" && window.SBoxSpark) {
+        const mountDaily = () => {
+          if (state.nav === "gallery" && state.filter === "ALL" && !state.query.trim() && state.currentRun === null) {
+            window.SBoxSpark.mountDailyStrip(els.dailyStripSlot, false);
+          }
+        };
+        if ("requestIdleCallback" in window) requestIdleCallback(mountDaily, { timeout: 1200 });
+        else setTimeout(mountDaily, 220);
+      } else {
+        els.dailyStripSlot.innerHTML = "";
+      }
     }
     renderHero(useHero ? visible[0] : null);
     const list = useHero ? visible.slice(1) : visible;
+    renderFeedProgressive(list, q ? hitMap : null);
+  }
 
-    els.feedStream.innerHTML = `<div class="visual-grid">${list.map((it) => H.buildFeedCardHtml(it, state, q ? hitMap.get(Number(it.run_number)) : null)).join("")}</div>`;
+  const FEED_BATCH = 18;
+  let feedObserver = null;
+  function renderFeedProgressive(list, hitMap) {
+    if (feedObserver) { feedObserver.disconnect(); feedObserver = null; }
+    let rendered = Math.min(FEED_BATCH, list.length);
+    const cardHtml = (it) => H.buildFeedCardHtml(it, state, hitMap ? hitMap.get(Number(it.run_number)) : null);
+    const hasMore = rendered < list.length;
+    els.feedStream.innerHTML = `<div class="visual-grid" id="feed-grid">${list.slice(0, rendered).map(cardHtml).join("")}</div>${hasMore ? '<div id="feed-sentinel" style="height:1px"></div>' : ""}`;
+    if (!hasMore) return;
+    const grid = els.feedStream.querySelector("#feed-grid");
+    const sentinel = els.feedStream.querySelector("#feed-sentinel");
+    if (!grid || !sentinel) return;
+    const appendMore = () => {
+      if (rendered >= list.length) {
+        if (feedObserver) { feedObserver.disconnect(); feedObserver = null; }
+        sentinel.remove();
+        return;
+      }
+      const nextEnd = Math.min(rendered + FEED_BATCH, list.length);
+      grid.insertAdjacentHTML("beforeend", list.slice(rendered, nextEnd).map(cardHtml).join(""));
+      rendered = nextEnd;
+      if (rendered >= list.length) {
+        if (feedObserver) { feedObserver.disconnect(); feedObserver = null; }
+        sentinel.remove();
+      }
+    };
+    if ("IntersectionObserver" in window) {
+      feedObserver = new IntersectionObserver((entries) => {
+        if (entries.some((e) => e.isIntersecting)) appendMore();
+      }, { rootMargin: "650px 0px" });
+      feedObserver.observe(sentinel);
+    } else {
+      while (rendered < list.length) appendMore();
+    }
   }
 
   function setNav(nav, opts) {
@@ -395,7 +439,7 @@
   }
   async function openEpisodeShare(it, focus) {
     if (!it || !window.SBoxShare) return;
-    if ((!(it.video && it.video.poster) || !(it.slides && it.slides.pages && it.slides.pages.length)) && it.has_detail && !it._detailLoaded) {
+    if (it.has_detail && !it._detailLoaded) {
       try { await (it._detailPromise || prefetchDetail(it.run_number)); } catch (_) {}
     }
     if (state.role === "guest") sendGuestSignal(it.run_number, "share");
@@ -440,6 +484,10 @@
         it.shorts = detail.shorts || it.shorts || [];
         it.images = detail.images || [];
         it.flow_media = detail.flow_media || null;
+        if (detail.visual) it.visual = detail.visual;
+        if (detail.reusable_workflow !== undefined) it.reusable_workflow = detail.reusable_workflow;
+        if (detail.docs_url !== undefined) it.docs_url = detail.docs_url;
+        if (detail.notebook !== undefined) it.notebook = detail.notebook;
         it.cost_note = detail.cost_note || "";
         it._detailLoaded = true;
         return it;
