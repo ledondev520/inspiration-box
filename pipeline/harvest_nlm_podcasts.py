@@ -33,7 +33,7 @@ AUDIO_DIR = BOX_FOLDER / "音频"
 MANIFEST_PATH = Path(os.environ.get("BOX_MANIFEST_PATH", "/var/lib/surprise-box/published/manifest.json"))
 DRIVE_DIR = os.environ.get("SBOX_DRIVE_DIR", "gdrive:ai-workspace/surprise-3day")
 
-AUDIO_FORMATS = ("deep-dive", "critique", "debate")
+AUDIO_FORMATS = ("deep-dive", "debate")
 EDITORIAL_TOKENS = ("编辑", "听读", "朗读", "讲读", "讲解视频原声", "配乐")
 PODCAST_PROMPT = (
     "全中文自然口语双人深度对话，像两个懂行的聪明朋友聊天，把真源里的实测数字、"

@@ -39,7 +39,7 @@ VAULT_ROOT = Path(
 BOX_FOLDER = VAULT_ROOT / "00-每日惊喜盒"
 DRIVE_DIR = "gdrive:ai-workspace/surprise-3day"
 
-AUDIO_FORMATS = ("deep-dive", "critique", "debate")
+AUDIO_FORMATS = ("deep-dive", "debate")
 INFOGRAPHIC_STYLES = ("bento-grid", "editorial", "professional", "scientific", "sketch-note")
 EXPLAINER_STYLES = ("whiteboard", "retro-print", "watercolor", "paper-craft", "classic", "heritage")
 REPORT_FORMATS = ("study-guide", "briefing-doc", "blog-post")
