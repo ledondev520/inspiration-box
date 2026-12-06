@@ -324,6 +324,22 @@ def main() -> int:
 
         # 3. Auto-generate Feimu Flow editorial cover if missing, then mirror notes to 30 TB Drive
         ok_cover, cover_msg = (ensure_flow_cover(rn) if rc == 0 else (False, "skipped:agent_rc_nonzero"))
+        # 3.5 Harvest any deferred NotebookLM native podcasts that finished since prior runs & gently queue 1 missing
+        harvest_info: dict[str, Any] | None = None
+        harvest_script = SCRIPT_DIR / "harvest_nlm_podcasts.py"
+        if harvest_script.is_file():
+            try:
+                hr = _run([sys.executable, str(harvest_script), "--lookback", "30", "--queue-missing", "1"], timeout=360)
+                if hr.returncode == 0 and hr.stdout.strip():
+                    hd = json.loads(hr.stdout)
+                    harvest_info = {
+                        "harvested": hd.get("harvested_count", 0),
+                        "queued": hd.get("queued_count", 0),
+                        "republished": hd.get("republished", False),
+                    }
+            except Exception as exc:
+                harvest_info = {"error": str(exc)[:120]}
+
         ok_sync, sync_msg = sync_notes_to_drive()
         _log_event({
             "event": "cycle_end",
@@ -333,6 +349,7 @@ def main() -> int:
             "gpu_active_after": gpu_active,
             "flow_cover_ok": ok_cover,
             "flow_cover_msg": cover_msg,
+            "podcast_harvest": harvest_info,
             "notes_drive_sync": ok_sync,
             "sync_msg": sync_msg,
             "out_tail": out_tail[-400:],

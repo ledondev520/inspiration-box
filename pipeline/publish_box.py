@@ -324,6 +324,16 @@ def load_starmap_meta() -> dict | None:
     return info
 
 
+def _audio_priority_key(path: Path) -> tuple[int, int, int]:
+    """Prefer native NotebookLM long podcasts over short editorial TTS fallbacks."""
+    stem = path.stem.lower()
+    is_editorial = any(tok in stem for tok in ("编辑", "听读", "朗读", "讲读", "讲解视频原声", "配乐"))
+    is_nlm_named = ("-nlm-" in stem) or (stem.endswith("-播客") and not is_editorial)
+    dur = probe_duration_sec(path)
+    sz = path.stat().st_size if path.is_file() else 0
+    return (1 if (is_nlm_named and dur >= 240) else 0, 0 if is_editorial else 1, dur or (sz // 8000))
+
+
 def _is_audio_clip(path: Path) -> bool:
     low = path.stem.lower()
     return any(tok in low for tok in ("-clip-", "_clip_", "clip-", "切片", "高光"))
@@ -518,7 +528,11 @@ def build_stage() -> dict:
             item["canvas"] = {"file": out_name, "name": cpath.name, "node_count": ncount}
 
         audio_hits = find_by_run_pattern(BOX_FOLDER / "音频", run_num, ".mp3")
-        main_audio_hits = [p for p in audio_hits if not _is_audio_clip(p)]
+        main_audio_hits = sorted(
+            (p for p in audio_hits if not _is_audio_clip(p)),
+            key=_audio_priority_key,
+            reverse=True,
+        )
         clip_audio_hits = [p for p in audio_hits if _is_audio_clip(p)]
         drive_audio = fm.get("podcast_link", "")
         if not drive_audio:

@@ -319,8 +319,9 @@ def main() -> int:
     else:
         results["artifacts"]["mind_map"] = ensure_mindmap_canvas(nb_id, tag, slug)
 
-    # Check live 5-hour Studio window so heavy slide/video jobs never starve core podcast/infographic/report
+    # Check live 5-hour Studio window so heavy slide/video jobs never starve core native podcast
     rem_5h = 100.0
+    audio_cost_pct = 40.0
     try:
         rc_q, out_q, _ = run_cmd(["notebooklm", "usage", "--json"], timeout=25)
         if rc_q == 0 and out_q:
@@ -329,14 +330,35 @@ def main() -> int:
                 if isinstance(w, dict) and w.get("kind") == "five_hour" and w.get("remaining_percent") is not None:
                     rem_5h = float(w["remaining_percent"])
                     break
+            for act in (ud.get("actions") or []):
+                if isinstance(act, dict) and act.get("kind") == "audio_overview" and act.get("estimated_cost_percent"):
+                    audio_cost_pct = max(25.0, float(act["estimated_cost_percent"]))
+                    break
     except Exception:
         pass
-    allow_slides = rem_5h >= 55.0
-    allow_video = (args.run % 2 == 1) and (rem_5h >= 72.0)
-    results["quota_guard"] = {"five_hour_remaining_pct": round(rem_5h, 1), "allow_slides": allow_slides, "allow_video": allow_video}
+    # Reserve native podcast quota first; avoid launching BOTH slides (~47%) and video (~41%) in the same run
+    rem_after_audio = rem_5h - (0.0 if "audio" in existing else audio_cost_pct)
+    allow_video = (args.run % 2 == 1) and (rem_after_audio >= 45.0)
+    allow_slides = (not allow_video) and (rem_after_audio >= 50.0)
+    results["quota_guard"] = {
+        "five_hour_remaining_pct": round(rem_5h, 1),
+        "audio_reserved_pct": round(audio_cost_pct, 1),
+        "rem_after_audio_pct": round(rem_after_audio, 1),
+        "allow_slides": allow_slides,
+        "allow_video": allow_video,
+    }
 
-    # 2. Fire async Studio artifacts concurrently (--no-wait), prioritizing core high-value formats first
+    # 2. Fire async Studio artifacts concurrently (--no-wait), ALWAYS launching native podcast FIRST
     jobs_spec: list[tuple[str, list[str]]] = [
+        (
+            "audio",
+            [
+                "notebooklm", "generate", "audio",
+                "全中文自然口语双人对话，像两个懂行的聪明朋友聊天，直接讲实测数字、反常识结论和怎么用，绝不念PPT、不做一分钟速览、不堆黑话",
+                "-n", nb_id, "--format", prof["audio_format"], "--length", prof["audio_length"],
+                "--language", "zh_Hans", "--no-wait", "--retry", "2", "--json",
+            ],
+        ),
         (
             "infographic",
             [
@@ -345,15 +367,6 @@ def main() -> int:
                 "-n", nb_id, "--orientation", "portrait", "--detail", "detailed",
                 "--style", prof["infographic_style"], "--language", "zh_Hans",
                 "--no-wait", "--retry", "2", "--json",
-            ],
-        ),
-        (
-            "audio",
-            [
-                "notebooklm", "generate", "audio",
-                "全中文自然口语双人对话，像两个懂行的聪明朋友聊天，直接讲实测数字、反常识结论和怎么用，绝不念PPT、不堆黑话",
-                "-n", nb_id, "--format", prof["audio_format"], "--length", prof["audio_length"],
-                "--language", "zh_Hans", "--no-wait", "--retry", "2", "--json",
             ],
         ),
         (
