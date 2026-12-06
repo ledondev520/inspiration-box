@@ -631,6 +631,42 @@ def discover_missing_delivered_runs(box_folder: Path, existing_runs: list[dict],
     return extras
 
 
+def plan_cold_uploads(
+    cold_names: list[str], media_dir: Path, cur_cold: dict[str, dict], staged_meta: dict[str, dict],
+) -> tuple[list[str], list[str]]:
+    already_cold, need_upload = [], []
+    for n in cold_names:
+        rec = cur_cold.get(n)
+        sp = media_dir / n
+        local_sz = sp.stat().st_size if sp.is_file() else 0
+        sm = staged_meta.get(n) if isinstance(staged_meta.get(n), dict) else {}
+        if not isinstance(rec, dict):
+            need_upload.append(n)
+            continue
+        rec_sz = int(rec.get("size_bytes") or 0)
+        changed = (
+            (local_sz > 0 and rec_sz != local_sz)
+            or (sm.get("name") and rec.get("name") and sm.get("name") != rec.get("name"))
+            or (sm.get("duration_sec") and rec.get("duration_sec") and int(sm["duration_sec"]) != int(rec["duration_sec"]))
+        )
+        (need_upload if changed else already_cold).append(n)
+    return already_cold, need_upload
+
+
+def build_cold_merge_entries(names: list[str], media_dir: Path, staged_meta: dict[str, dict], local_publish: bool) -> dict[str, dict]:
+    merged: dict[str, dict] = {}
+    cache_dir = Path(os.environ.get("BOX_COLD_CACHE_DIR", "/var/lib/surprise-box/cold-cache")) if local_publish else None
+    for n in names:
+        meta = dict(staged_meta.get(n)) if isinstance(staged_meta.get(n), dict) else {"file": n}
+        sp = media_dir / n
+        if sp.is_file():
+            meta["size_bytes"] = sp.stat().st_size
+        merged[n] = meta
+        if cache_dir and cache_dir.is_dir():
+            (cache_dir / n).unlink(missing_ok=True)
+    return merged
+
+
 def offload_to_drive(stage_dir: Path, media_dir: Path, cold_names: list[str], drive_remote: str) -> bool:
     """Incrementally offload heavy cold media (.mp4/.pptx/.pdf) to 30 TB Google Drive via rclone."""
     if not cold_names or not drive_remote:
