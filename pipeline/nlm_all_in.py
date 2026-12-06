@@ -322,6 +322,8 @@ def main() -> int:
     # Check live 5-hour Studio window so heavy slide/video jobs never starve core native podcast
     rem_5h = 100.0
     audio_cost_pct = 40.0
+    audio_has_imm = True
+    audio_deferred_rem = 0
     try:
         rc_q, out_q, _ = run_cmd(["notebooklm", "usage", "--json"], timeout=25)
         if rc_q == 0 and out_q:
@@ -331,34 +333,45 @@ def main() -> int:
                     rem_5h = float(w["remaining_percent"])
                     break
             for act in (ud.get("actions") or []):
-                if isinstance(act, dict) and act.get("kind") == "audio_overview" and act.get("estimated_cost_percent"):
-                    audio_cost_pct = max(25.0, float(act["estimated_cost_percent"]))
+                if isinstance(act, dict) and act.get("kind") == "audio_overview":
+                    if act.get("estimated_cost_percent"):
+                        audio_cost_pct = max(25.0, float(act["estimated_cost_percent"]))
+                    if act.get("has_sufficient_quota") is not None:
+                        audio_has_imm = bool(act["has_sufficient_quota"])
+                    audio_deferred_rem = int(act.get("remaining_deferred_artifact_generations") or 0)
                     break
     except Exception:
         pass
     # Reserve native podcast quota first; avoid launching BOTH slides (~47%) and video (~41%) in the same run
-    rem_after_audio = rem_5h - (0.0 if "audio" in existing else audio_cost_pct)
+    rem_after_audio = rem_5h - (0.0 if ("audio" in existing or not audio_has_imm) else audio_cost_pct)
     allow_video = (args.run % 2 == 1) and (rem_after_audio >= 45.0)
     allow_slides = (not allow_video) and (rem_after_audio >= 50.0)
+    use_audio_later = (not audio_has_imm) and (audio_deferred_rem > 0)
     results["quota_guard"] = {
         "five_hour_remaining_pct": round(rem_5h, 1),
         "audio_reserved_pct": round(audio_cost_pct, 1),
+        "audio_has_immediate": audio_has_imm,
+        "audio_deferred_remaining": audio_deferred_rem,
+        "audio_use_later": use_audio_later,
         "rem_after_audio_pct": round(rem_after_audio, 1),
         "allow_slides": allow_slides,
         "allow_video": allow_video,
     }
 
+    audio_cmd = [
+        "notebooklm", "generate", "audio",
+        "全中文自然口语双人对话，像两个懂行的聪明朋友聊天，直接讲实测数字、反常识结论和怎么用，绝不念PPT、不做一分钟速览、不堆黑话",
+        "-n", nb_id, "--format", prof["audio_format"], "--length", prof["audio_length"],
+        "--language", "zh_Hans", "--no-wait",
+    ]
+    if use_audio_later:
+        audio_cmd.extend(["--later", "--json"])
+    else:
+        audio_cmd.extend(["--retry", "2", "--json"])
+
     # 2. Fire async Studio artifacts concurrently (--no-wait), ALWAYS launching native podcast FIRST
     jobs_spec: list[tuple[str, list[str]]] = [
-        (
-            "audio",
-            [
-                "notebooklm", "generate", "audio",
-                "全中文自然口语双人对话，像两个懂行的聪明朋友聊天，直接讲实测数字、反常识结论和怎么用，绝不念PPT、不做一分钟速览、不堆黑话",
-                "-n", nb_id, "--format", prof["audio_format"], "--length", prof["audio_length"],
-                "--language", "zh_Hans", "--no-wait", "--retry", "2", "--json",
-            ],
-        ),
+        ("audio", audio_cmd),
         (
             "infographic",
             [
@@ -459,8 +472,22 @@ def main() -> int:
         payload = parse_json_maybe(out)
         aid = extract_task_id(payload, out)
         if rc == 0 and aid:
-            pending[key] = aid
-            results["artifacts"][key] = {"id": aid, "status": "queued"}
+            if key == "audio" and use_audio_later:
+                results["artifacts"][key] = {"id": aid, "status": "deferred_later", "note": "queued via --later for auto-harvest"}
+            else:
+                pending[key] = aid
+                results["artifacts"][key] = {"id": aid, "status": "queued"}
+        elif key == "audio" and not use_audio_later and audio_deferred_rem > 0:
+            later_cmd = [c for c in cmd if c not in ("--retry", "2")]
+            later_cmd.insert(-1, "--later")
+            rc_l, out_l, err_l = run_cmd(later_cmd, timeout=45)
+            aid_l = extract_task_id(parse_json_maybe(out_l), out_l)
+            if rc_l == 0 and aid_l:
+                results["artifacts"][key] = {"id": aid_l, "status": "deferred_later", "note": "fallback queued via --later for auto-harvest"}
+            else:
+                msg = (err_l or out_l or err or out or f"exit {rc}")[:240]
+                results["errors"][key] = f"launch failed: {msg}"
+                results["artifacts"][key] = {"ok": False, "error": msg}
         else:
             msg = (err or out or f"exit {rc}")[:240]
             results["errors"][key] = f"launch failed: {msg}"

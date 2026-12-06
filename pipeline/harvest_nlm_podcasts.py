@@ -255,30 +255,32 @@ def run_harvest(
         else:
             missing_pool.append((rn, nb_id, str(it.get("topic") or "")))
 
-    # Optional gentle queue-fill for missing recent episodes (uses deferred slots or surplus quota)
+    # Optional gentle queue-fill for missing recent episodes (uses --later deferred slots when immediate quota is low)
     if queue_missing > 0 and missing_pool:
         rem_5h, has_imm, deferred = get_audio_quota()
         budget = min(queue_missing, len(missing_pool))
-        can_queue = (deferred > 0) or (has_imm and rem_5h >= 55.0)
+        use_later = not (has_imm and rem_5h >= 55.0)
+        can_queue = (deferred > 0) if use_later else True
         if can_queue:
             if not dry_run:
                 run_cmd(["notebooklm", "language", "set", "zh_Hans"], timeout=25)
-            slots_left = deferred if not (has_imm and rem_5h >= 55.0) else max(1, deferred)
-            for rn, nb_id, topic in missing_pool[: min(budget, max(1, slots_left))]:
+            cap = min(budget, deferred) if use_later else budget
+            for rn, nb_id, topic in missing_pool[:cap]:
                 fmt = AUDIO_FORMATS[max(0, rn - 1) % len(AUDIO_FORMATS)]
                 if dry_run:
-                    queued.append({"dry_run": True, "run": rn, "format": fmt, "topic": topic[:40]})
+                    queued.append({"dry_run": True, "run": rn, "format": fmt, "later": use_later, "topic": topic[:40]})
                     continue
-                rc_g, out_g, err_g = run_cmd(
-                    [
-                        "notebooklm", "generate", "audio", PODCAST_PROMPT,
-                        "-n", nb_id, "--format", fmt, "--length", "default",
-                        "--language", "zh_Hans", "--no-wait", "--retry", "1", "--json",
-                    ],
-                    timeout=60,
-                )
+                cmd_g = [
+                    "notebooklm", "generate", "audio", PODCAST_PROMPT,
+                    "-n", nb_id, "--format", fmt, "--length", "default",
+                    "--language", "zh_Hans", "--no-wait",
+                ]
+                if use_later:
+                    cmd_g.append("--later")
+                cmd_g.append("--json")
+                rc_g, out_g, err_g = run_cmd(cmd_g, timeout=45)
                 if rc_g == 0:
-                    queued.append({"ok": True, "run": rn, "format": fmt, "out": out_g[:140]})
+                    queued.append({"ok": True, "run": rn, "format": fmt, "later": use_later, "out": out_g[:140]})
                 else:
                     errors.append({"run": rn, "queue_error": (err_g or out_g)[:160]})
 
@@ -288,6 +290,8 @@ def run_harvest(
         if pub.is_file():
             env = os.environ.copy()
             env.setdefault("SBOX_LOCAL_PUBLISH", "1")
+            env.setdefault("ULTRA_KIT_HOME", str(KIT_DIR))
+            env.setdefault("ULTRA_VAULT_ROOT", str(VAULT_ROOT))
             r_pub = subprocess.run([sys.executable, str(pub)], env=env, capture_output=True, text=True, timeout=300)
             republished = (r_pub.returncode == 0)
             if not republished:
