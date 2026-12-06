@@ -236,7 +236,7 @@ def run_harvest(
         arts = (parse_json_maybe(out) or {}).get("artifacts") or []
         auds = [a for a in arts if isinstance(a, dict) and str(a.get("type") or "").lower() == "audio"]
         done = [a for a in auds if str(a.get("status") or "").lower() == "completed" or a.get("status_id") == 3]
-        in_prog = [a for a in auds if str(a.get("status") or "").lower() in ("in_progress", "queued", "pending") or a.get("status_id") in (1, 2)]
+        in_prog = [a for a in auds if str(a.get("status") or "").lower() in ("in_progress", "queued", "pending", "scheduled", "deferred") or a.get("status_id") in (1, 2)]
         if done:
             # Prefer newest completed Audio Overview
             best = done[-1]
