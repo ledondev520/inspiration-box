@@ -178,6 +178,7 @@ def call_vertex_gemini(
                 usage["_elapsed_sec"] = round(time.monotonic() - t0, 2)
                 usage["_model"] = model
                 usage["_project"] = proj_i
+                usage["_label"] = tgt["label"]
                 usage["_attempts"] = total_attempts
                 return text.strip(), usage
             except urllib.error.HTTPError as exc:
@@ -233,6 +234,8 @@ def record_usage(run_num: int, mode: str, usage: dict) -> float:
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "run_number": run_num,
         "mode": mode,
+        "project": usage.get("_project", ""),
+        "label": usage.get("_label", ""),
         "model": usage.get("_model", DEFAULT_MODEL),
         "prompt_tokens": prompt_t,
         "cached_tokens": cached_t,
