@@ -13,8 +13,9 @@ import sys
 import threading
 import time
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+import fast_cache
+import link_parser
 import rag_routes
 import spark_expand
 
@@ -33,6 +34,8 @@ SPARK_LOCK = threading.Lock()
 CACHE_LOCK = threading.Lock()
 _STARMAP_MEM_CACHE: tuple[str, int, int, dict, list[dict]] | None = None
 _SPARK_CACHE_MEM: tuple[str, int, int, dict] | None = None
+_RADAR_RESP_CACHE = fast_cache.EncodedRespCache(max_entries=8)
+_INBOX_RESP_CACHE = fast_cache.EncodedRespCache(max_entries=8)
 _CLUE_CHECKED_IDS: set[str] = set()
 _CLUE_BG_LOCK = threading.Lock()
 _CLUE_BG_RUNNING = False
@@ -50,29 +53,24 @@ def _cache_path(data_dir: Path) -> Path:
 
 
 def _read_json(path: Path, default: dict) -> dict:
-    if not path.is_file():
-        return dict(default)
-    try:
-        obj = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(obj, dict):
-            return obj
-    except Exception:
-        pass
-    return dict(default)
+    obj, _ = fast_cache.SHARED_JSON_CACHE.get(path, lambda: dict(default))
+    return obj if isinstance(obj, dict) else dict(default)
 
 
 def _write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.write_bytes(fast_cache.fast_dumps_bytes(payload) + b"\n")
     os.replace(tmp, path)
+    fast_cache.SHARED_JSON_CACHE.put_after_write(path, payload)
+    _INBOX_RESP_CACHE.clear()
+    _RADAR_RESP_CACHE.clear()
 
 
 def read_sparks(data_dir: Path) -> list[dict]:
-    with SPARK_LOCK:
-        data = _read_json(_sparks_path(data_dir), {"items": []})
-        items = data.get("items")
-        return list(items) if isinstance(items, list) else []
+    data = _read_json(_sparks_path(data_dir), {"items": []})
+    items = data.get("items")
+    return list(items) if isinstance(items, list) else []
 
 
 def _load_starmap_bundle(data_dir: Path, published_dir: Path) -> tuple[dict, list[dict], tuple]:
@@ -85,7 +83,7 @@ def _load_starmap_bundle(data_dir: Path, published_dir: Path) -> tuple[dict, lis
                 cached = _STARMAP_MEM_CACHE
                 if cached and cached[:3] == key:
                     return cached[3], cached[4], key
-                obj = json.loads(cand.read_text(encoding="utf-8"))
+                obj = fast_cache.fast_loads(cand.read_bytes())
                 if isinstance(obj, dict):
                     islands = [
                         x for x in (obj.get("islands") or [])
@@ -132,16 +130,9 @@ def _doc_card(d: dict) -> dict:
     folder = str(d.get("folder") or "其他")[:40]
     src_lbl = _hygiene.friendly_source_label(mt, grp, folder) if _hygiene else MEDIA_LABEL.get(mt, "笔记")
     return {
-        "id": str(d.get("id") or ""),
-        "title": title[:96],
-        "folder": folder,
-        "group": grp,
-        "media_type": mt,
-        "media_label": MEDIA_LABEL.get(mt, "笔记"),
-        "source_label": src_lbl,
-        "snippet": snippet,
-        "tags": list(d.get("tags") or [])[:4],
-        "run_number": run_num,
+        "id": str(d.get("id") or ""), "title": title[:96], "folder": folder, "group": grp,
+        "media_type": mt, "media_label": MEDIA_LABEL.get(mt, "笔记"), "source_label": src_lbl,
+        "snippet": snippet, "tags": list(d.get("tags") or [])[:4], "run_number": run_num,
     }
 
 
@@ -219,8 +210,12 @@ def pick_collision(
     pools = _get_spark_pools(idx)
     top_folders = pools["top_folders"]
     vec_pack = idx.get("vec_pack")
-    vecs = vec_pack[0] if isinstance(vec_pack, tuple) and len(vec_pack) == 2 else idx.get("vectors")
-    doc_to_row = vec_pack[1] if isinstance(vec_pack, tuple) and len(vec_pack) == 2 else None
+    if isinstance(vec_pack, tuple) and len(vec_pack) >= 2:
+        vecs = vec_pack[2] if (len(vec_pack) >= 3 and vec_pack[2] is not None) else vec_pack[0]
+        doc_to_row = vec_pack[1]
+    else:
+        vecs = idx.get("vectors")
+        doc_to_row = None
     anchor_i = _find_anchor_idx(idx, run_number, starred_runs, mode, rng, pools=pools)
     if anchor_i is None:
         return {"ok": False, "error": "no_docs"}
@@ -278,13 +273,9 @@ def pick_collision(
         best_sim = 0.52
 
     return {
-        "ok": True,
-        "mode": mode,
-        "seed": seed,
+        "ok": True, "mode": mode, "seed": seed,
         "similarity_pct": max(1, min(99, int(round(best_sim * 100)))),
-        "bridge_reason": reason,
-        "card_a": _doc_card(doc_a),
-        "card_b": _doc_card(docs[best_idx]),
+        "bridge_reason": reason, "card_a": _doc_card(doc_a), "card_b": _doc_card(docs[best_idx]),
         "llm_enabled": rag_routes._llm_config() is not None,
     }
 
@@ -292,15 +283,10 @@ def pick_collision(
 def _manifest_card(it: dict) -> dict:
     v = it.get("visual") or {}
     return {
-        "id": f"run-{it.get('run_number')}",
-        "title": str(v.get("short_title") or it.get("topic") or "")[:96],
-        "folder": "00-每日惊喜盒",
-        "group": "box",
-        "media_type": "note",
-        "media_label": "灵感盒",
+        "id": f"run-{it.get('run_number')}", "title": str(v.get("short_title") or it.get("topic") or "")[:96],
+        "folder": "00-每日惊喜盒", "group": "box", "media_type": "note", "media_label": "灵感盒",
         "snippet": str(v.get("for_you_one") or it.get("summary") or "")[:150],
-        "tags": [str(v.get("pillar") or "ai")],
-        "run_number": int(it.get("run_number") or 0) or None,
+        "tags": [str(v.get("pillar") or "ai")], "run_number": int(it.get("run_number") or 0) or None,
     }
 
 
@@ -313,9 +299,7 @@ def build_daily_deck(data_dir: Path, published_dir: Path, manifest: dict, feedba
 
 
 def _call_raw_llm(prompt: str, max_tokens: int = 720, temperature: float = 0.45, timeout: float = 18.0) -> tuple[str | None, str]:
-    txt, reason, model = rag_routes.call_gemini_text(
-        prompt, max_tokens=max_tokens, temperature=temperature, timeout=timeout
-    )
+    txt, reason, model = rag_routes.call_gemini_text(prompt, max_tokens=max_tokens, temperature=temperature, timeout=timeout)
     return (txt, model) if txt else (None, reason or "empty")
 
 
@@ -342,6 +326,8 @@ def _clean_line(s: str, limit: int = 160) -> str:
 def _read_cache_store_locked(data_dir: Path) -> dict:
     global _SPARK_CACHE_MEM
     cpath = _cache_path(data_dir)
+    if _SPARK_CACHE_MEM and _SPARK_CACHE_MEM[0] == str(cpath) and _SPARK_CACHE_MEM[1] == -1:
+        return _SPARK_CACHE_MEM[3]
     if not cpath.is_file():
         return {"entries": {}}
     try:
@@ -350,7 +336,7 @@ def _read_cache_store_locked(data_dir: Path) -> dict:
         cached = _SPARK_CACHE_MEM
         if cached and cached[:3] == key:
             return cached[3]
-        obj = json.loads(cpath.read_text(encoding="utf-8"))
+        obj = fast_cache.fast_loads(cpath.read_bytes())
         if isinstance(obj, dict):
             _SPARK_CACHE_MEM = (key[0], key[1], key[2], obj)
             return obj
@@ -378,12 +364,8 @@ def _cache_set(data_dir: Path, key: str, value: dict) -> None:
                 entries.pop(k_drop, None)
         payload = {"entries": entries}
         cpath = _cache_path(data_dir)
-        _write_json(cpath, payload)
-        try:
-            st = cpath.stat()
-            _SPARK_CACHE_MEM = (str(cpath), st.st_mtime_ns, st.st_size, payload)
-        except Exception:
-            _SPARK_CACHE_MEM = None
+        _SPARK_CACHE_MEM = (str(cpath), -1, len(entries), payload)
+        fast_cache.SHARED_DEBOUNCED_WRITER.schedule(cpath, fast_cache.fast_dumps_bytes(payload))
 
 
 def _ignite_collision(data_dir: Path, card_a: dict, card_b: dict, force: bool = False) -> dict:
@@ -542,60 +524,9 @@ def _ignite_challenge(data_dir: Path, published_dir: Path, manifest: dict, run_n
     }
 
 
-_URL_RE = re.compile(r"https?://[^\s<>\"'\]]+", re.IGNORECASE)
-_DROP_QS_EXACT = {
-    "fbclid", "gclid", "spm", "spm_id_from", "vd_source", "from", "isappinstalled",
-    "ref", "share_token", "xsec_token", "xsec_source", "share_from_user_hidden",
-    "chksm", "scene", "mpshare", "srcid", "poc_token", "sharer_shareinfo",
-    "sharer_shareinfo_first", "s", "t", "a",
-}
-
-
-def _normalize_url_key(raw_url: str) -> str:
-    u = (raw_url or "").strip().rstrip(".,);")
-    if not u:
-        return ""
-    try:
-        p = urlparse(u)
-    except Exception:
-        return u.lower()
-    host = (p.netloc or "").lower()
-    if host.startswith("www."):
-        host = host[4:]
-    if host in ("twitter.com", "mobile.twitter.com", "mobile.x.com"):
-        host = "x.com"
-    path = re.sub(r"/+$", "", p.path or "") or "/"
-    q_pairs = parse_qsl(p.query or "", keep_blank_values=False)
-    if host == "x.com" and re.search(r"/status/\d+", path, re.IGNORECASE):
-        path = path.lower()
-        q_pairs = []
-    elif host == "mp.weixin.qq.com":
-        if path.startswith("/s/") and len(path) > 3:
-            q_pairs = []
-        else:
-            q_pairs = [(k, v) for k, v in q_pairs if k in ("__biz", "mid", "idx", "sn")]
-    elif host.endswith("xiaohongshu.com") and ("/explore/" in path or "/discovery/item/" in path):
-        q_pairs = []
-    elif host.endswith("bilibili.com") and "/video/" in path:
-        q_pairs = [(k, v) for k, v in q_pairs if k == "p"]
-    else:
-        q_pairs = [
-            (k, v) for k, v in q_pairs
-            if not k.lower().startswith("utm_") and k.lower() not in _DROP_QS_EXACT
-        ]
-    q_pairs.sort()
-    return urlunparse(("https", host, path, "", urlencode(q_pairs), ""))
-
-
-def _spark_dedupe_key(text: str, url: str = "") -> str:
-    explicit = (url or "").strip()
-    if explicit:
-        return "url:" + _normalize_url_key(explicit)
-    m = _URL_RE.search(text or "")
-    if m:
-        return "url:" + _normalize_url_key(m.group(0))
-    norm = re.sub(r"\s+", " ", (text or "")).strip().lower()
-    return "txt:" + norm
+_URL_RE = link_parser._DEDUPE_URL_RE
+_normalize_url_key = link_parser.normalize_url_key
+_spark_dedupe_key = link_parser.spark_dedupe_key
 
 
 def find_duplicate_spark(data_dir: Path, text: str, url: str = "") -> tuple[dict | None, int]:
@@ -793,32 +724,43 @@ def handle_get(handler, path: str, qs: dict, data_dir: Path, published_dir: Path
         if not feed_p.is_file():
             alt_p = Path("/var/lib/ultra-runner/feeds/aihot_feed.json")
             feed_p = alt_p if alt_p.is_file() else feed_p
-        payload = {"ok": True, "updated_at": "", "counts": {"aihot_hot": 0, "aihot_item": 0, "other": 0}, "items": []}
-        if feed_p.is_file():
-            try:
-                raw = json.loads(feed_p.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    payload.update(raw)
-            except Exception:
-                pass
-        queued_urls: set[str] = set()
+        raw_feed, feed_sig = fast_cache.SHARED_JSON_CACHE.get(feed_p, lambda: {})
+        sp_p = _sparks_path(data_dir)
+        sp_sig = (0, 0)
         if not is_guest:
-            for sp in read_sparks(data_dir):
-                u = str(sp.get("url") or "").strip().rstrip("/").lower()
-                if u:
-                    queued_urls.add(u)
-                m_u = re.search(r"https?://[^\s<>\"'\]]+", str(sp.get("text") or ""))
-                if m_u:
-                    queued_urls.add(m_u.group(0).rstrip(".,);/").lower())
-        enriched = []
-        for row in (payload.get("items") or []):
-            if not isinstance(row, dict):
-                continue
-            u_norm = str(row.get("url") or "").strip().rstrip("/").lower()
-            enriched.append({**row, "queued": bool(u_norm and u_norm in queued_urls)})
-        payload["items"] = enriched
-        payload["ok"] = True
-        handler.send_json(200, payload, cache_control="private, no-cache")
+            _, sp_sig = fast_cache.SHARED_JSON_CACHE.get(sp_p, lambda: {"items": []})
+        ck = ("radar", str(feed_p), feed_sig, is_guest, sp_sig)
+        hit = _RADAR_RESP_CACHE.get(ck)
+        if hit is None:
+            payload = {"ok": True, "updated_at": "", "counts": {"aihot_hot": 0, "aihot_item": 0, "other": 0}, "items": []}
+            if isinstance(raw_feed, dict):
+                payload.update(raw_feed)
+            queued_urls: set[str] = set()
+            if not is_guest:
+                for sp in read_sparks(data_dir):
+                    u = str(sp.get("url") or "").strip().rstrip("/").lower()
+                    if u:
+                        queued_urls.add(u)
+                    m_u = _URL_RE.search(str(sp.get("text") or ""))
+                    if m_u:
+                        queued_urls.add(m_u.group(0).rstrip(".,);/").lower())
+            enriched = []
+            for row in (payload.get("items") or []):
+                if not isinstance(row, dict):
+                    continue
+                u_norm = str(row.get("url") or "").strip().rstrip("/").lower()
+                enriched.append({**row, "queued": bool(u_norm and u_norm in queued_urls)})
+            payload["items"] = enriched
+            payload["ok"] = True
+            raw_b = fast_cache.fast_dumps_bytes(payload)
+            raw_b, gz_b, br_b = fast_cache.compress_variants(raw_b, min_size=512)
+            etag = f'W/"rad-{"g" if is_guest else "o"}-{hashlib.sha1(raw_b).hexdigest()[:12]}"'
+            hit = _RADAR_RESP_CACHE.put(ck, (raw_b, gz_b, br_b, etag))
+        raw_b, gz_b, br_b, etag = hit
+        fast_cache.send_encoded_bytes(
+            handler, 200, "application/json; charset=utf-8", raw_b, gz_b, br_b,
+            etag=etag, cache_control="private, no-cache", head_only=(handler.command == "HEAD"),
+        )
         return True
 
     if path == "/api/spark/inbox":
@@ -833,7 +775,20 @@ def handle_get(handler, path: str, qs: dict, data_dir: Path, published_dir: Path
         ]
         if unchecked:
             _kick_clue_refresh(data_dir, published_dir, load_manifest_fn, unchecked)
-        handler.send_json(200, {"ok": True, "total": len(items), "items": items})
+        sp_p = _sparks_path(data_dir)
+        _, sp_sig = fast_cache.SHARED_JSON_CACHE.get(sp_p, lambda: {"items": []})
+        ck = ("inbox", str(sp_p), sp_sig, len(items))
+        hit = _INBOX_RESP_CACHE.get(ck)
+        if hit is None:
+            raw_b = fast_cache.fast_dumps_bytes({"ok": True, "total": len(items), "items": items})
+            raw_b, gz_b, br_b = fast_cache.compress_variants(raw_b, min_size=512)
+            etag = f'W/"inb-{hashlib.sha1(raw_b).hexdigest()[:12]}"'
+            hit = _INBOX_RESP_CACHE.put(ck, (raw_b, gz_b, br_b, etag))
+        raw_b, gz_b, br_b, etag = hit
+        fast_cache.send_encoded_bytes(
+            handler, 200, "application/json; charset=utf-8", raw_b, gz_b, br_b,
+            etag=etag, cache_control="private, no-cache", head_only=(handler.command == "HEAD"),
+        )
         return True
 
     manifest = load_manifest_fn()
@@ -844,8 +799,13 @@ def handle_get(handler, path: str, qs: dict, data_dir: Path, published_dir: Path
             refresh = int((qs.get("refresh", ["0"])[0] or "0"))
         except ValueError:
             refresh = 0
-        payload, etag = _build_daily_deck_cached(data_dir, published_dir, manifest, fb_items, refresh=refresh)
-        handler.send_json(200, payload, cache_control="private, no-cache", etag=etag)
+        raw_b, gz_b, br_b, etag = spark_expand.build_daily_deck_encoded(
+            sys.modules[__name__], data_dir, published_dir, manifest, fb_items, refresh=refresh,
+        )
+        fast_cache.send_encoded_bytes(
+            handler, 200, "application/json; charset=utf-8", raw_b, gz_b, br_b,
+            etag=etag, cache_control="private, no-cache", head_only=(handler.command == "HEAD"),
+        )
         return True
 
     if path == "/api/spark/collide":

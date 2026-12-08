@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import http.client
 import json
@@ -14,12 +13,15 @@ from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import urlparse
 
+import fast_cache
 import lab_routes
 import rag_index
 
 ASK_ASSETS = ("ask.css", "ask-page.js")
 MEDIA_TYPES = rag_index.MEDIA_TYPES
-_ASK_HTML_CACHE: tuple[tuple[tuple[str, int], ...], bytes, str] | None = None
+_ASK_HTML_LOCK = threading.Lock()
+_ASK_HTML_CACHE: tuple[float, tuple[tuple[str, int], ...], bytes, bytes, bytes, str] | None = None
+_META_RESP_CACHE = fast_cache.EncodedRespCache(max_entries=16)
 _HTTP_POOL_LOCK = threading.Lock()
 _HTTP_POOL: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
 _LLM_STAT_LOCK = threading.Lock()
@@ -437,17 +439,15 @@ def _ensure_cache_loaded_locked(data_dir: Path) -> None:
 def _persist_cache_locked(data_dir: Path) -> None:
     cpath = _cache_file(data_dir)
     try:
-        cpath.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cpath.with_suffix(".json.tmp")
         payload = {"entries": [[k, v] for k, v in _ANSWER_CACHE.items()]}
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, cpath)
+        fast_cache.SHARED_DEBOUNCED_WRITER.schedule(cpath, fast_cache.fast_dumps_bytes(payload))
     except Exception:
         pass
 
 
 def reset_answer_cache() -> None:
     global _ANSWER_CACHE_DIR
+    fast_cache.SHARED_DEBOUNCED_WRITER.flush_now()
     with _ANSWER_CACHE_LOCK:
         _ANSWER_CACHE.clear()
         _ANSWER_CACHE_DIR = None
@@ -493,12 +493,19 @@ def _synthesize_local_answer(
     return head + "\n" + "\n".join(bullets)
 
 
-def _render_ask_html(web_dir: Path) -> tuple[bytes, str] | None:
+def _render_ask_html_full(web_dir: Path) -> tuple[bytes, bytes, bytes, str] | None:
     global _ASK_HTML_CACHE
+    now = time.monotonic()
+    ttl = fast_cache.web_stat_ttl()
+    with _ASK_HTML_LOCK:
+        hit = _ASK_HTML_CACHE
+        if hit and ttl > 0 and (now - hit[0]) < ttl and hit[1][0][0] == str(web_dir):
+            return hit[2], hit[3], hit[4], hit[5]
+
     priv_html = web_dir.parent / "private" / "ask.html"
     if not priv_html.is_file():
         return None
-    sig: list[tuple[str, int]] = [("ask.html", priv_html.stat().st_mtime_ns)]
+    sig: list[tuple[str, int]] = [(str(web_dir), priv_html.stat().st_mtime_ns)]
     versions: dict[str, str] = {}
     for asset in ASK_ASSETS:
         ap = web_dir / asset
@@ -507,15 +514,25 @@ def _render_ask_html(web_dir: Path) -> tuple[bytes, str] | None:
             sig.append((asset, st.st_mtime_ns))
             versions[asset] = f"{st.st_mtime_ns & 0xFFFFFF:x}{st.st_size & 0xFFFF:x}"
     sig_t = tuple(sig)
-    if _ASK_HTML_CACHE and _ASK_HTML_CACHE[0] == sig_t:
-        return _ASK_HTML_CACHE[1], _ASK_HTML_CACHE[2]
+    with _ASK_HTML_LOCK:
+        hit = _ASK_HTML_CACHE
+        if hit and hit[1] == sig_t:
+            _ASK_HTML_CACHE = (now, sig_t, hit[2], hit[3], hit[4], hit[5])
+            return hit[2], hit[3], hit[4], hit[5]
     text = priv_html.read_text(encoding="utf-8")
     for asset, ver in versions.items():
         text = text.replace(f'"{asset}"', f'"{asset}?v={ver}"')
     raw = text.encode("utf-8")
+    raw, gz, br = fast_cache.compress_variants(raw, min_size=256)
     etag = f'W/"ask-{hashlib.sha256(raw).hexdigest()[:14]}"'
-    _ASK_HTML_CACHE = (sig_t, raw, etag)
-    return raw, etag
+    with _ASK_HTML_LOCK:
+        _ASK_HTML_CACHE = (now, sig_t, raw, gz, br, etag)
+    return raw, gz, br, etag
+
+
+def _render_ask_html(web_dir: Path) -> tuple[bytes, str] | None:
+    built = _render_ask_html_full(web_dir)
+    return (built[0], built[3]) if built else None
 
 
 _GUEST_SUGGESTED = [
@@ -547,13 +564,11 @@ def check_guest_ai_rate(ip: str) -> bool:
 
 def _guest_dismissed_runs(data_dir: Path) -> set[int]:
     p = data_dir / "feedback.json"
-    if not p.is_file():
+    obj, _ = fast_cache.SHARED_JSON_CACHE.get(p, lambda: {"items": {}})
+    items = obj.get("items") if isinstance(obj, dict) else {}
+    if not isinstance(items, dict):
         return set()
-    try:
-        items = json.loads(p.read_text(encoding="utf-8")).get("items") or {}
-        return {int(k) for k, v in items.items() if str(k).isdigit() and isinstance(v, dict) and v.get("rating") == "dismiss"}
-    except Exception:
-        return set()
+    return {int(k) for k, v in items.items() if str(k).isdigit() and isinstance(v, dict) and v.get("rating") == "dismiss"}
 
 
 def _guest_box_meta(idx: dict, dismissed: set[int]) -> tuple[int, int, int, dict[str, int]]:
@@ -579,30 +594,15 @@ def handle_get(handler, path: str, head_only: bool, data_dir: Path, published_di
         if role is None:
             lab_routes._send_auth_gate(handler, "问灵感盒", head_only)
             return True
-        built = _render_ask_html(web_dir)
+        built = _render_ask_html_full(web_dir)
         if not built:
             handler.send_json(404, {"error": "ask_not_ready"})
             return True
-        raw_html, etag = built
-        if handler._etag_matches(etag):
-            handler.send_response(HTTPStatus.NOT_MODIFIED)
-            handler.send_header("ETag", etag)
-            handler.send_header("Cache-Control", "private, no-cache")
-            handler.end_headers()
-            return True
-        want_gz = handler.client_wants_gzip(brotli_handled=True) if hasattr(handler, "client_wants_gzip") else ("gzip" in handler.headers.get("Accept-Encoding", "").lower())
-        body = gzip.compress(raw_html, compresslevel=6) if want_gz else raw_html
-        handler.send_response(HTTPStatus.OK)
-        handler.send_header("Content-Type", "text/html; charset=utf-8")
-        if want_gz:
-            handler.send_header("Content-Encoding", "gzip")
-            handler.send_header("Vary", "Accept-Encoding")
-        handler.send_header("ETag", etag)
-        handler.send_header("Cache-Control", "private, no-cache")
-        handler.send_header("Content-Length", str(len(body)))
-        handler.end_headers()
-        if not head_only:
-            handler.wfile.write(body)
+        raw_html, gz_html, br_html, etag = built
+        fast_cache.send_encoded_bytes(
+            handler, HTTPStatus.OK, "text/html; charset=utf-8", raw_html, gz_html, br_html,
+            etag=etag, cache_control="private, no-cache", head_only=head_only,
+        )
         return True
 
     if path == "/api/ask-vault/meta":
@@ -614,64 +614,60 @@ def handle_get(handler, path: str, head_only: bool, data_dir: Path, published_di
         idx = rag_index.get_index(data_dir, published_dir)
         cfg = _llm_config()
         llm_on = cfg is not None
+        llm_sig = (cfg["provider"], cfg["model"]) if cfg else ("", "")
         if not idx:
-            handler.send_json(200, {
-                "role": role,
-                "ready": False,
-                "total_docs": 0,
-                "total_chunks": 0,
-                "text_docs": 0,
-                "visual_docs": 0,
-                "media_counts": {mt: 0 for mt in MEDIA_TYPES},
-                "has_vectors": False,
-                "llm_enabled": llm_on,
-                "llm_provider": "" if is_guest else (cfg["provider"] if cfg else ""),
-                "llm_model": "" if is_guest else (cfg["model"] if cfg else ""),
-                "updated_at": "",
-                "model": "",
-                "folders": [],
+            payload = {
+                "role": role, "ready": False, "total_docs": 0, "total_chunks": 0,
+                "text_docs": 0, "visual_docs": 0, "media_counts": {mt: 0 for mt in MEDIA_TYPES},
+                "has_vectors": False, "llm_enabled": llm_on,
+                "llm_provider": "" if is_guest else llm_sig[0], "llm_model": "" if is_guest else llm_sig[1],
+                "updated_at": "", "model": "", "folders": [],
                 "suggested_questions": _GUEST_SUGGESTED if is_guest else _SUGGESTED,
-            })
+            }
+            raw = fast_cache.fast_dumps_bytes(payload)
+            raw, gz, br = fast_cache.compress_variants(raw, min_size=512)
+            etag = f'W/"askm-empty-{role}-{hashlib.sha1(raw).hexdigest()[:10]}"'
+            fast_cache.send_encoded_bytes(
+                handler, HTTPStatus.OK, "application/json; charset=utf-8", raw, gz, br,
+                etag=etag, cache_control="private, no-cache", head_only=head_only,
+            )
             return True
-        if is_guest:
-            dismissed = _guest_dismissed_runs(data_dir)
-            g_tot, g_txt, g_vis, g_mc = _guest_box_meta(idx, dismissed)
-            handler.send_json(200, {
-                "role": "guest",
-                "ready": g_tot > 0,
-                "total_docs": g_tot,
-                "total_chunks": g_tot,
-                "text_docs": g_txt,
-                "visual_docs": g_vis,
-                "media_counts": g_mc,
-                "has_vectors": idx["has_vectors"],
-                "llm_enabled": llm_on,
-                "llm_provider": "",
-                "llm_model": "",
-                "updated_at": idx["updated_at"],
-                "model": "",
-                "folders": [],
-                "suggested_questions": _GUEST_SUGGESTED,
-            })
-            return True
-        handler.send_json(200, {
-            "role": "owner",
-            "ready": idx["ready"],
-            "total_docs": idx["total_docs"],
-            "total_chunks": idx.get("total_chunks", idx["total_docs"]),
-            "text_docs": idx["text_docs"],
-            "visual_docs": idx["visual_docs"],
-            "media_counts": idx["media_counts"],
-            "has_vectors": idx["has_vectors"],
-            "llm_enabled": llm_on,
-            "llm_provider": cfg["provider"] if cfg else "",
-            "llm_model": cfg["model"] if cfg else "",
-            "usage_today": get_usage_today(),
-            "updated_at": idx["updated_at"],
-            "model": idx["model"],
-            "folders": idx["folders"],
-            "suggested_questions": _SUGGESTED,
-        })
+        dismissed = _guest_dismissed_runs(data_dir) if is_guest else set()
+        usage = None if is_guest else get_usage_today()
+        ck = (
+            role, idx.get("sig"), llm_sig,
+            tuple(sorted(dismissed)) if is_guest else (),
+            (usage["day"], usage["calls"], usage["output_tokens"]) if usage else (),
+        )
+        hit = _META_RESP_CACHE.get(ck)
+        if hit is None:
+            if is_guest:
+                g_tot, g_txt, g_vis, g_mc = _guest_box_meta(idx, dismissed)
+                payload = {
+                    "role": "guest", "ready": g_tot > 0, "total_docs": g_tot, "total_chunks": g_tot,
+                    "text_docs": g_txt, "visual_docs": g_vis, "media_counts": g_mc,
+                    "has_vectors": idx["has_vectors"], "llm_enabled": llm_on, "llm_provider": "", "llm_model": "",
+                    "updated_at": idx["updated_at"], "model": "", "folders": [], "suggested_questions": _GUEST_SUGGESTED,
+                }
+            else:
+                payload = {
+                    "role": "owner", "ready": idx["ready"], "total_docs": idx["total_docs"],
+                    "total_chunks": idx.get("total_chunks", idx["total_docs"]),
+                    "text_docs": idx["text_docs"], "visual_docs": idx["visual_docs"],
+                    "media_counts": idx["media_counts"], "has_vectors": idx["has_vectors"],
+                    "llm_enabled": llm_on, "llm_provider": llm_sig[0], "llm_model": llm_sig[1],
+                    "usage_today": usage, "updated_at": idx["updated_at"], "model": idx["model"],
+                    "folders": idx["folders"], "suggested_questions": _SUGGESTED,
+                }
+            raw = fast_cache.fast_dumps_bytes(payload)
+            raw, gz, br = fast_cache.compress_variants(raw, min_size=512)
+            etag = f'W/"askm-{role}-{hashlib.sha1(raw).hexdigest()[:12]}"'
+            hit = _META_RESP_CACHE.put(ck, (raw, gz, br, etag))
+        raw, gz, br, etag = hit
+        fast_cache.send_encoded_bytes(
+            handler, HTTPStatus.OK, "application/json; charset=utf-8", raw, gz, br,
+            etag=etag, cache_control="private, no-cache", head_only=head_only,
+        )
         return True
 
     return False

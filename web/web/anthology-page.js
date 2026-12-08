@@ -9,7 +9,27 @@
   const hero = document.getElementById("anth-hero");
   const stage = document.getElementById("anth-stage");
   const esc = (v) => String(v || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  const mediaUrl = (f) => `media/${encodeURIComponent(String(f || "").replace(/^media\//, ""))}`;
+  const mediaUrl = (f) => {
+    const clean = String(f || "").trim().replace(/^\/+/, "").replace(/^media\//, "");
+    return clean ? "media/" + clean.split("/").filter(Boolean).map(encodeURIComponent).join("/") : "";
+  };
+  function idbSub(mode, key, val) {
+    if (typeof indexedDB === "undefined") return Promise.resolve(null);
+    return new Promise((resolve) => {
+      try {
+        const open = indexedDB.open("sbox-idb-v1", 1);
+        open.onupgradeneeded = () => { if (!open.result.objectStoreNames.contains("kv")) open.result.createObjectStore("kv"); };
+        open.onerror = () => resolve(null);
+        open.onsuccess = () => {
+          const tx = open.result.transaction("kv", mode === "set" ? "readwrite" : "readonly");
+          const store = tx.objectStore("kv");
+          const req = mode === "set" ? store.put(val, key) : store.get(key);
+          req.onsuccess = () => resolve(mode === "set" ? true : (req.result || null));
+          req.onerror = () => resolve(null);
+        };
+      } catch (_) { resolve(null); }
+    });
+  }
 
   function applyRoleUI() {
     const isGuest = S.role === "guest";
@@ -62,10 +82,9 @@
     `;
   }
 
-  function renderToc() {
+  function buildTocRowsHtml() {
     const isGuest = S.role === "guest";
     const toc = (S.data && Array.isArray(S.data.toc)) ? S.data.toc : [];
-    const pillars = (S.data && Array.isArray(S.data.pillars)) ? S.data.pillars : [];
     const filtered = toc.filter((it) => {
       if (S.slot !== "ALL" && it.slot !== S.slot) return false;
       if (S.q) {
@@ -74,10 +93,7 @@
       }
       return true;
     });
-    const chips = [`<button type="button" class="anth-fchip ${S.slot === "ALL" ? "active" : ""}" data-slot="ALL">全部 ${toc.length}</button>`]
-      .concat(pillars.map((p) => `<button type="button" class="anth-fchip ${S.slot === p.slot ? "active" : ""}" data-slot="${esc(p.slot)}">${esc(p.name)} ${p.count}</button>`))
-      .join("");
-    const rows = filtered.map((it) => {
+    return filtered.map((it) => {
       const tags = [
         !isGuest && it.rating === "spark" && '<span class="anth-pill">觉得好</span>',
         !isGuest && it.rating === "deep" && '<span class="anth-pill">重点深挖</span>',
@@ -90,17 +106,35 @@
         <div class="toc-sum">${esc(it.summary)}</div>
       </a>`;
     }).join("") || '<div class="anth-empty">没有找到匹配的期次。</div>';
+  }
+
+  function renderToc() {
+    const toc = (S.data && Array.isArray(S.data.toc)) ? S.data.toc : [];
+    const pillars = (S.data && Array.isArray(S.data.pillars)) ? S.data.pillars : [];
+    const chips = [`<button type="button" class="anth-fchip ${S.slot === "ALL" ? "active" : ""}" data-slot="ALL">全部 ${toc.length}</button>`]
+      .concat(pillars.map((p) => `<button type="button" class="anth-fchip ${S.slot === p.slot ? "active" : ""}" data-slot="${esc(p.slot)}">${esc(p.name)} ${p.count}</button>`))
+      .join("");
 
     stage.innerHTML = `
       <div class="anth-card">
         <div class="anth-filter-row">${chips}</div>
         <input id="anth-q" class="anth-search" type="search" value="${esc(S.q)}" placeholder="搜索期号或主题...">
-        <div class="toc-list">${rows}</div>
+        <div class="toc-list" id="anth-toc-list">${buildTocRowsHtml()}</div>
       </div>
     `;
-    stage.querySelectorAll("[data-slot]").forEach((b) => b.addEventListener("click", () => { S.slot = b.dataset.slot; renderToc(); }));
+    const listEl = document.getElementById("anth-toc-list");
+    stage.querySelectorAll("[data-slot]").forEach((b) => b.addEventListener("click", () => {
+      S.slot = b.dataset.slot;
+      stage.querySelectorAll("[data-slot]").forEach((x) => x.classList.toggle("active", x === b));
+      if (listEl) listEl.innerHTML = buildTocRowsHtml();
+    }));
     const qEl = document.getElementById("anth-q");
-    if (qEl) qEl.addEventListener("input", (ev) => { S.q = ev.target.value.trim().toLowerCase(); renderToc(); });
+    if (qEl) {
+      qEl.addEventListener("input", (ev) => {
+        S.q = ev.target.value.trim().toLowerCase();
+        if (listEl) listEl.innerHTML = buildTocRowsHtml();
+      });
+    }
   }
 
   function renderBench() {
@@ -168,7 +202,7 @@
         const vurl = mediaUrl(s.file);
         const rtag = s.run_number ? `R${String(s.run_number).padStart(2, "0")}` : "高光";
         const box = poster
-          ? `<button type="button" class="short-stage" data-play-short="${esc(vurl)}" data-poster="${esc(poster)}" aria-label="播放 ${esc(s.title)}"><img class="short-poster" src="${esc(poster)}" alt="${esc(s.title)}" loading="lazy"><span class="short-play-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><polygon points="8 5 19 12 8 19 8 5"/></svg></span></button>`
+          ? `<button type="button" class="short-stage" data-play-short="${esc(vurl)}" data-poster="${esc(poster)}" aria-label="播放 ${esc(s.title)}"><img class="short-poster" src="${esc(poster)}" alt="${esc(s.title)}" loading="lazy" decoding="async"><span class="short-play-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><polygon points="8 5 19 12 8 19 8 5"/></svg></span></button>`
           : `<video class="short-video" controls playsinline preload="none" src="${esc(vurl)}"></video>`;
         return `<div class="short-card">${box}<div class="short-meta"><div class="short-head"><span class="lab-pill lab-mono">${esc(rtag)}</span><span class="lab-pill soft lab-mono">${s.duration_sec || 30}s</span></div><div class="short-title">${esc(s.title)}</div></div></div>`;
       }).join("");
@@ -230,21 +264,41 @@
 
   document.querySelectorAll(".anth-tab").forEach((b) => b.addEventListener("click", () => { S.tab = b.dataset.tab; render(); }));
 
+  function anthSig(d) {
+    if (!d) return "";
+    const m = d.meta || {};
+    return `${d.role || ""}|${m.generated_at || ""}|${(d.toc || []).length}|${m.total_clips || 0}|${m.total_shorts || 0}`;
+  }
+
+  function applyAnthData(d) {
+    S.data = d;
+    S.role = d && d.role === "guest" ? "guest" : "owner";
+    applyRoleUI();
+    renderHero();
+    render();
+  }
+
   async function load() {
+    let cachedSig = "";
+    const cached = await idbSub("get", "sub:anthology");
+    if (cached && cached.meta) {
+      cachedSig = anthSig(cached);
+      applyAnthData(cached);
+    }
     try {
-      const r = await fetch("api/anthology", { credentials: "same-origin" });
+      const bootP = window.__anthBoot || null;
+      window.__anthBoot = null;
+      const r = (bootP ? await bootP : null) || await fetch("api/anthology", { credentials: "same-origin" });
       if (r.status === 401) { location.href = "./"; return; }
       if (r.status === 403) {
         stage.innerHTML = '<div class="anth-card"><div class="anth-empty">当前账号无权查看合集内容。</div></div>';
         return;
       }
-      S.data = await r.json();
-      S.role = S.data && S.data.role === "guest" ? "guest" : "owner";
-      applyRoleUI();
-      renderHero();
-      render();
+      const fresh = await r.json();
+      idbSub("set", "sub:anthology", fresh);
+      if (anthSig(fresh) !== cachedSig) applyAnthData(fresh);
     } catch (_) {
-      stage.innerHTML = '<div class="anth-card"><div class="anth-empty">合集加载失败，请刷新重试。</div></div>';
+      if (!S.data) stage.innerHTML = '<div class="anth-card"><div class="anth-empty">合集加载失败，请刷新重试。</div></div>';
     }
   }
   load();

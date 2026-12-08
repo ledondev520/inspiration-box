@@ -18,6 +18,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+import publish_extras
+import publish_precompute
 import publish_wave4
 
 try:
@@ -173,19 +175,23 @@ def _stage_video_entry(
     copy_fn: Callable[[Path, Path], None],
 ) -> tuple[str, str]:
     v_out = f"{out_stem}.mp4"
-    copy_fn(vsrc, media_dir / v_out)
+    fs_src = publish_precompute.ensure_mp4_faststart(vsrc, VIDEO_CACHE_DIR)
+    copy_fn(fs_src, media_dir / v_out)
     wanted_media.add(v_out)
     poster_out = ""
     candidates = [
         Path(poster_hint) if poster_hint else Path(""),
+        vsrc.with_name(f"{vsrc.stem}-poster.webp"),
         vsrc.with_name(f"{vsrc.stem}-poster.jpg"),
+        vsrc.with_suffix(".webp"),
         vsrc.with_suffix(".jpg"),
         vsrc.with_suffix(".png"),
     ]
     psrc = next((p for p in candidates if str(p) and p.is_file()), None)
     if psrc:
-        poster_out = f"{out_stem}-poster{psrc.suffix.lower()}"
-        copy_fn(psrc, media_dir / poster_out)
+        poster_out = publish_extras.stage_image_fast(
+            psrc, media_dir, f"{out_stem}-poster", copy_fn, max_px_override=540, quality_override=75,
+        )
         wanted_media.add(poster_out)
     else:
         gen_p = _ensure_poster(vsrc, VIDEO_CACHE_DIR / f"{out_stem}-poster.webp")
@@ -212,6 +218,36 @@ def _extract_keywords(title: str, summary: str, tags: list[str]) -> list[str]:
     return out
 
 
+def _compute_rag_input_sig(
+    src_bundle: Path,
+    src_vecs: Path,
+    media_dir: Path,
+    manifest_items: list[dict] | None,
+    gpu_lab: dict | None,
+) -> str:
+    b_st = src_bundle.stat() if src_bundle.is_file() else None
+    v_st = src_vecs.stat() if src_vecs.is_file() else None
+    m_sig = [
+        (int(it.get("run_number") or 0), str(it.get("detail_ver") or len(str(it.get("markdown") or ""))), str(it.get("cover") or ""))
+        for it in (manifest_items or [])
+        if isinstance(it, dict)
+    ]
+    img_names = sorted(
+        p.name for p in media_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".webp", ".jpg", ".jpeg", ".png")
+    ) if media_dir.is_dir() else []
+    g_upd = str((gpu_lab or {}).get("updated_at") or "") if isinstance(gpu_lab, dict) else ""
+    blob = publish_precompute.compact_json_bytes({
+        "b": (b_st.st_mtime_ns, b_st.st_size) if b_st else None,
+        "v": (v_st.st_mtime_ns, v_st.st_size) if v_st else None,
+        "m": m_sig,
+        "imgs": len(img_names),
+        "imgs_h": publish_precompute.sha256_bytes("\n".join(img_names).encode("utf-8"))[:12],
+        "g": g_upd,
+    })
+    return publish_precompute.sha256_bytes(blob)[:16]
+
+
 def stage_vault_rag_bundle(
     stage_dir: Path,
     copy_fn: Callable[[Path, Path], None],
@@ -220,8 +256,9 @@ def stage_vault_rag_bundle(
     vlm_index_path: Path | None = None,
     manifest_items: list[dict] | None = None,
     gpu_lab: dict | None = None,
+    vault_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Stage authenticated-only vault_rag_bundle.json (+ optional .npz) in stage root (never in media/)."""
+    """Incrementally stage vault_rag_bundle.json + pre-built vault_rag_csr.npz & vault_rag_meta.json."""
     search_dirs = [eval_dir] if eval_dir is not None else [EVAL_RESULTS_DIR, VLM_OUT_DIR, STARMAP_DIR]
     bundle_cands = [d / "vault_rag_bundle.json" for d in search_dirs if (d / "vault_rag_bundle.json").is_file()]
     vec_cands = [d / "vault_rag_vectors.npz" for d in search_dirs if (d / "vault_rag_vectors.npz").is_file()]
@@ -229,21 +266,39 @@ def stage_vault_rag_bundle(
     src_vecs = max(vec_cands, key=lambda p: p.stat().st_mtime) if vec_cands else (search_dirs[0] / "vault_rag_vectors.npz")
     dst_bundle = stage_dir / "vault_rag_bundle.json"
     dst_vecs = stage_dir / "vault_rag_vectors.npz"
+    dst_csr = stage_dir / "vault_rag_csr.npz"
+    dst_meta = stage_dir / "vault_rag_meta.json"
+    sig_file = stage_dir / ".rag_stage_sig.json"
 
     if src_vecs.is_file():
         copy_fn(src_vecs, dst_vecs)
     if src_bundle.is_file():
+        source_sig = _compute_rag_input_sig(src_bundle, src_vecs, stage_dir / "media", manifest_items, gpu_lab)
+        prev_sig = read_json_safe(sig_file) or {}
+        if (
+            isinstance(prev_sig, dict)
+            and prev_sig.get("source_sig") == source_sig
+            and dst_bundle.is_file()
+            and dst_csr.is_file()
+            and dst_meta.is_file()
+        ):
+            return {
+                "source": "gpu_oss_eval_cached",
+                "total_docs": int(prev_sig.get("total_docs") or 0),
+                "has_vectors": dst_vecs.is_file(),
+            }
         loaded = read_json_safe(src_bundle) or {}
+        import sys as _sys
+        _kit_dir = str(Path(__file__).resolve().parent)
+        if _kit_dir not in _sys.path:
+            _sys.path.insert(0, _kit_dir)
+        import rag_chunker  # type: ignore
+
         if manifest_items is not None or gpu_lab is not None:
             try:
-                import sys as _sys
-                _kit_dir = str(Path(__file__).resolve().parent)
-                if _kit_dir not in _sys.path:
-                    _sys.path.insert(0, _kit_dir)
-                import rag_chunker  # type: ignore
-
                 loaded, _ = rag_chunker.enrich_rag_bundle(
                     loaded,
+                    vault_root=vault_root if vault_root is not None else rag_chunker.DEFAULT_VAULT,
                     media_dir=stage_dir / "media",
                     manifest_items=manifest_items,
                     gpu_lab=gpu_lab,
@@ -267,20 +322,39 @@ def stage_vault_rag_bundle(
                         clean_docs.append(dc)
                     loaded["docs"] = clean_docs
                     loaded["total_docs"] = sum(1 for d in clean_docs if not d.get("parent_id"))
-                tmp = dst_bundle.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(loaded, ensure_ascii=False) + "\n", encoding="utf-8")
-                os.replace(tmp, dst_bundle)
-                os.chmod(dst_bundle, 0o644)
+                loaded["hygiene_clean"] = True
+                loaded["bundle_sig"] = source_sig
+                publish_precompute.write_bytes_if_changed(dst_bundle, publish_precompute.compact_json_bytes(loaded))
             except Exception as exc:
-                import sys as _sys
                 _sys.stderr.write(f"[publish_gpu_lab] rag_chunker enrich failed ({exc}); keeping source bundle\n")
                 copy_fn(src_bundle, dst_bundle)
         else:
             copy_fn(src_bundle, dst_bundle)
+        try:
+            rag_chunker.build_rag_csr_snapshot(
+                loaded,
+                dst_vecs if dst_vecs.is_file() else None,
+                stage_dir,
+                source_sig,
+                media_dir=stage_dir / "media",
+                manifest_items=manifest_items,
+            )
+            if dst_bundle.is_file():
+                b_ns = dst_bundle.stat().st_mtime_ns
+                for p_out in (dst_csr, dst_meta):
+                    if p_out.is_file() and p_out.stat().st_mtime_ns < b_ns:
+                        os.utime(p_out, ns=(b_ns, b_ns))
+        except Exception as exc:
+            _sys.stderr.write(f"[publish_gpu_lab] csr snapshot build failed ({exc})\n")
         docs = loaded.get("docs") or loaded.get("notes") or []
+        total_docs = int(loaded.get("total_docs") or len(docs))
+        publish_precompute.write_bytes_if_changed(
+            sig_file,
+            publish_precompute.compact_json_bytes({"source_sig": source_sig, "total_docs": total_docs}),
+        )
         return {
             "source": "gpu_oss_eval",
-            "total_docs": int(loaded.get("total_docs") or len(docs)),
+            "total_docs": total_docs,
             "has_vectors": dst_vecs.is_file(),
         }
 
@@ -341,16 +415,27 @@ def stage_vault_rag_bundle(
     bundle = {
         "updated_at": dt.datetime.now(TZ).isoformat(timespec="seconds"),
         "model": "BAAI/bge-m3 + BM25-hybrid",
+        "hygiene_clean": True,
         "total_docs": len(docs),
         "text_docs": text_count,
         "visual_docs": len(docs) - text_count,
         "docs": docs,
     }
     if docs:
-        tmp = dst_bundle.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(bundle, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, dst_bundle)
-        os.chmod(dst_bundle, 0o644)
+        raw_fb = publish_precompute.compact_json_bytes(bundle)
+        publish_precompute.write_bytes_if_changed(dst_bundle, raw_fb)
+        try:
+            import rag_chunker  # type: ignore
+            rag_chunker.build_rag_csr_snapshot(
+                bundle,
+                dst_vecs if dst_vecs.is_file() else None,
+                stage_dir,
+                publish_precompute.sha256_bytes(raw_fb)[:16],
+                media_dir=stage_dir / "media",
+                manifest_items=manifest_items,
+            )
+        except Exception:
+            pass
     return {"source": "sanitized_corpus_fallback", "total_docs": len(docs), "has_vectors": dst_vecs.is_file()}
 
 
@@ -385,15 +470,16 @@ def _restore_cold_poster(
     copy_fn: Callable[[Path, Path], None],
 ) -> str:
     cands = [
+        cache_dir / f"{stem}-poster.webp",
         cache_dir / Path(poster_hint).name if poster_hint else Path(""),
         cache_dir / f"{stem}-poster.jpg",
-        cache_dir / f"{stem}-poster.webp",
         cache_dir / f"{stem}-poster.png",
     ]
     for p in cands:
         if str(p) and p.is_file():
-            out_p = f"{stem}-poster{p.suffix.lower()}"
-            copy_fn(p, media_dir / out_p)
+            out_p = publish_extras.stage_image_fast(
+                p, media_dir, f"{stem}-poster", copy_fn, max_px_override=540, quality_override=75,
+            )
             wanted_media.add(out_p)
             return out_p
     return ""

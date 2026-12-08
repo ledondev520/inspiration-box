@@ -8,6 +8,7 @@ Preserves monotonic run numbering (last_run_number) and purged_topics so deleted
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import json
 import os
@@ -22,7 +23,9 @@ VAULT_ROOT = Path(os.environ.get("ULTRA_VAULT_ROOT", "/var/lib/ultra-runner/vaul
 BOX_FOLDER = VAULT_ROOT / "00-每日惊喜盒"
 STATE_PATH = KIT_DIR / "inspiration_3day_state.json"
 VISUALS_PATH = KIT_DIR / "box_visuals.json"
-VIDEO_CACHE_DIR = KIT_DIR / "video_cache"
+COLD_INDEX_PATH = KIT_DIR / "cold_media_index.json"
+VIDEO_CACHE_DIR = KIT_DIR / "box-media-cache"
+LEGACY_VIDEO_CACHE_DIR = KIT_DIR / "video_cache"
 FEEDBACK_PATH = Path(os.environ.get("BOX_FEEDBACK_PATH", "/var/lib/surprise-box/feedback.json"))
 DRIVE_NOTES_REMOTE = os.environ.get("SBOX_DRIVE_NOTES_REMOTE", "gdrive:ai-workspace/surprise-box-notes")
 DRIVE_MEDIA_REMOTE = os.environ.get("SBOX_DRIVE_MEDIA_REMOTE", "gdrive:ai-workspace/surprise-box-media")
@@ -76,6 +79,13 @@ def _matches_run(name: str, run_num: int) -> bool:
     return bool(re.match(pat, name, re.IGNORECASE))
 
 
+def _write_json_atomic(path: Path, obj: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def _delete_local_files(run_num: int, dry_run: bool = False) -> list[str]:
     removed: list[str] = []
     for sub in SUBDIRS:
@@ -98,17 +108,27 @@ def _delete_local_files(run_num: int, dry_run: bool = False) -> list[str]:
             shutil.rmtree(work_dir, ignore_errors=True)
         removed.append(work_dir.name)
 
-    if VIDEO_CACHE_DIR.is_dir():
-        for p in sorted(VIDEO_CACHE_DIR.iterdir()):
+    for cache_dir in (VIDEO_CACHE_DIR, LEGACY_VIDEO_CACHE_DIR):
+        if not cache_dir.is_dir():
+            continue
+        tag_dir = cache_dir.name
+        for p in sorted(cache_dir.iterdir()):
             if p.is_file() and _matches_run(p.name, run_num):
                 if not dry_run:
                     p.unlink(missing_ok=True)
-                removed.append(f"video_cache/{p.name}")
-        slides_dir = VIDEO_CACHE_DIR / "slides" / f"r{run_num:02d}"
-        if slides_dir.is_dir():
-            if not dry_run:
-                shutil.rmtree(slides_dir, ignore_errors=True)
-            removed.append(f"video_cache/slides/r{run_num:02d}")
+                removed.append(f"{tag_dir}/{p.name}")
+        for sub_name in ("slides", "thumbs"):
+            sub_dir = cache_dir / sub_name
+            if not sub_dir.is_dir():
+                continue
+            for p in sorted(sub_dir.iterdir()):
+                if _matches_run(p.name, run_num):
+                    if not dry_run:
+                        if p.is_dir():
+                            shutil.rmtree(p, ignore_errors=True)
+                        else:
+                            p.unlink(missing_ok=True)
+                    removed.append(f"{tag_dir}/{sub_name}/{p.name}")
 
     return removed
 
@@ -117,16 +137,19 @@ def _delete_drive_files(run_nums: list[int], dry_run: bool = False) -> dict:
     rclone = shutil.which("rclone")
     if not rclone or not run_nums:
         return {"ok": False, "reason": "rclone_missing_or_empty"}
-    notes_cmd = [rclone, "--config", RCLONE_CONF, "delete", DRIVE_NOTES_REMOTE]
-    media_cmd = [rclone, "--config", RCLONE_CONF, "delete", DRIVE_MEDIA_REMOTE]
+    notes_cmd = [rclone, "--config", RCLONE_CONF, "delete", DRIVE_NOTES_REMOTE, "--fast-list"]
+    media_cmd = [rclone, "--config", RCLONE_CONF, "delete", DRIVE_MEDIA_REMOTE, "--fast-list"]
     for rn in run_nums:
         notes_cmd.extend(["--include", f"R{rn:02d}-*", "--include", f"**/R{rn:02d}-*", "--include", f"r{rn:02d}-*", "--include", f"**/r{rn:02d}-*"])
         media_cmd.extend(["--include", f"r{rn:02d}-*", "--include", f"R{rn:02d}-*"])
     if dry_run:
         notes_cmd.append("--dry-run")
         media_cmd.append("--dry-run")
-    r1 = subprocess.run(notes_cmd, capture_output=True, text=True, timeout=180)
-    r2 = subprocess.run(media_cmd, capture_output=True, text=True, timeout=180)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(subprocess.run, notes_cmd, capture_output=True, text=True, timeout=180)
+        f2 = pool.submit(subprocess.run, media_cmd, capture_output=True, text=True, timeout=180)
+        r1 = f1.result()
+        r2 = f2.result()
     return {"ok": r1.returncode == 0 and r2.returncode == 0, "notes_rc": r1.returncode, "media_rc": r2.returncode}
 
 
@@ -135,7 +158,7 @@ def _upload_purged_manifest(purged_runs: list[int], dry_run: bool = False) -> No
     local_p = KIT_DIR / "purged_runs.json"
     if dry_run:
         return
-    local_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _write_json_atomic(local_p, payload)
     rclone = shutil.which("rclone")
     if rclone:
         subprocess.run(
@@ -217,7 +240,7 @@ def purge_dismissed(min_age_minutes: int = 10, explicit_runs: list[int] | None =
         state["last_run_number"] = max(max_before, max(purged_runs, default=0))
         state["purged_runs"] = sorted(purged_runs)
         state["purged_topics"] = purged_topics[-200:]
-        STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _write_json_atomic(STATE_PATH, state)
 
         if VISUALS_PATH.is_file():
             vis = json.loads(VISUALS_PATH.read_text(encoding="utf-8"))
@@ -227,7 +250,24 @@ def purge_dismissed(min_age_minutes: int = 10, explicit_runs: list[int] | None =
                     vis.pop(str(rn), None)
                     changed_v = True
             if changed_v:
-                VISUALS_PATH.write_text(json.dumps(vis, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                _write_json_atomic(VISUALS_PATH, vis)
+
+        if COLD_INDEX_PATH.is_file():
+            try:
+                cold_idx = json.loads(COLD_INDEX_PATH.read_text(encoding="utf-8"))
+                if isinstance(cold_idx, dict):
+                    target_set = set(targets)
+                    stale_keys = [
+                        k for k, v in cold_idx.items()
+                        if any(_matches_run(str(k), rn) for rn in target_set)
+                        or (isinstance(v, dict) and int(v.get("run_number") or 0) in target_set)
+                    ]
+                    if stale_keys:
+                        for k in stale_keys:
+                            cold_idx.pop(k, None)
+                        _write_json_atomic(COLD_INDEX_PATH, cold_idx)
+            except Exception:
+                pass
 
         changed_fb = False
         for rn in targets:
@@ -236,15 +276,22 @@ def purge_dismissed(min_age_minutes: int = 10, explicit_runs: list[int] | None =
                 changed_fb = True
         if changed_fb:
             fb["items"] = fb_items
-            FEEDBACK_PATH.write_text(json.dumps(fb, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            _write_json_atomic(FEEDBACK_PATH, fb)
 
-    drive_res = _delete_drive_files(targets, dry_run=dry_run)
-    _upload_purged_manifest(sorted(purged_runs), dry_run=dry_run)
+    def _run_drive_ops() -> dict:
+        res_d = _delete_drive_files(targets, dry_run=dry_run)
+        _upload_purged_manifest(sorted(purged_runs), dry_run=dry_run)
+        return res_d
 
     pub_rc = None
     if republish and not dry_run:
-        r_pub = subprocess.run([sys.executable, str(SCRIPT_DIR / "publish_box.py")], capture_output=True, text=True, timeout=300)
-        pub_rc = r_pub.returncode
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_drive = pool.submit(_run_drive_ops)
+            f_pub = pool.submit(subprocess.run, [sys.executable, str(SCRIPT_DIR / "publish_box.py")], capture_output=True, text=True, timeout=300)
+            drive_res = f_drive.result()
+            pub_rc = f_pub.result().returncode
+    else:
+        drive_res = _run_drive_ops()
 
     return {
         "ok": True,
@@ -259,6 +306,11 @@ def purge_dismissed(min_age_minutes: int = 10, explicit_runs: list[int] | None =
 
 
 def main() -> int:
+    try:
+        import publish_precompute  # type: ignore
+        publish_precompute.lower_process_priority()
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(description="Purge dismissed Inspiration Box episodes from VPS, Drive, and manifest")
     ap.add_argument("--min-age-minutes", type=int, default=10, help="Grace window before auto-purging dismissed runs (0 = immediate)")
     ap.add_argument("--runs", type=int, nargs="*", help="Explicit run numbers to purge (optional)")

@@ -24,6 +24,27 @@
   const MEDIA_LABELS = { note: "笔记", image: "图片", pdf: "文档", pptx: "PPT", video: "视频" };
 
   const esc = (v) => String(v || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const mediaUrl = (f) => {
+    const clean = String(f || "").trim().replace(/^\/+/, "").replace(/^media\//, "");
+    return clean ? "media/" + clean.split("/").filter(Boolean).map(encodeURIComponent).join("/") : "";
+  };
+  function idbSub(mode, key, val) {
+    if (typeof indexedDB === "undefined") return Promise.resolve(null);
+    return new Promise((resolve) => {
+      try {
+        const open = indexedDB.open("sbox-idb-v1", 1);
+        open.onupgradeneeded = () => { if (!open.result.objectStoreNames.contains("kv")) open.result.createObjectStore("kv"); };
+        open.onerror = () => resolve(null);
+        open.onsuccess = () => {
+          const tx = open.result.transaction("kv", mode === "set" ? "readwrite" : "readonly");
+          const store = tx.objectStore("kv");
+          const req = mode === "set" ? store.put(val, key) : store.get(key);
+          req.onsuccess = () => resolve(mode === "set" ? true : (req.result || null));
+          req.onerror = () => resolve(null);
+        };
+      } catch (_) { resolve(null); }
+    });
+  }
   let toastTimer = null;
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -80,7 +101,7 @@
       const mLbl = MEDIA_LABELS[mType] || "笔记";
       const grpLbl = c.group === "box" ? "灵感盒" : (c.group === "external" ? "外部资料" : "");
       const metaLine = [mLbl, grpLbl].filter(Boolean).join(" · ");
-      const thumb = c.image_file ? `<img class="cite-thumb" loading="lazy" src="media/${encodeURIComponent(c.image_file)}" alt="${esc(c.title)}">` : "";
+      const thumb = c.image_file ? `<img class="cite-thumb" loading="lazy" decoding="async" src="${mediaUrl(c.image_file)}" alt="${esc(c.title)}">` : "";
       const rn = Number(c.run_number || 0);
       const epLink = rn > 0
         ? `<a class="cite-ep-link ask-mono" href="./#r${rn}" data-ep-link="1" title="直达第 ${rn} 期" aria-label="直达第 ${rn} 期">第 ${rn} 期${JUMP_SVG}</a>`
@@ -294,6 +315,13 @@
     let buf = "";
     let accText = "";
     let gotDone = false;
+    let rafId = 0;
+
+    const flushDelta = () => {
+      rafId = 0;
+      const ansEl = document.getElementById("ask-answer-live");
+      if (ansEl) ansEl.innerHTML = formatAnswerHtml(accText);
+    };
 
     const handleBlock = (block) => {
       let evName = "message";
@@ -310,9 +338,9 @@
         renderStreamShell(payload);
       } else if (evName === "delta") {
         accText += payload.text || "";
-        const ansEl = document.getElementById("ask-answer-live");
-        if (ansEl) ansEl.innerHTML = formatAnswerHtml(accText);
+        if (!rafId) rafId = requestAnimationFrame(flushDelta);
       } else if (evName === "done") {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
         gotDone = true;
         const pillsEl = document.getElementById("ask-pills");
         if (pillsEl) {
@@ -451,55 +479,70 @@
     if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); runQuery(input.value); }
   });
 
+  function applyMeta(m) {
+    if (!m) return;
+    S.meta = m;
+    S.isGuest = m.role === "guest";
+    S.llmEnabled = Boolean(m.llm_enabled);
+    S.synthesize = S.llmEnabled;
+    if (S.isGuest) {
+      S.scope = "box";
+      document.title = "问灵感盒";
+      const titleEl = document.querySelector(".ask-title");
+      if (titleEl) titleEl.textContent = "问灵感盒";
+      const topR = document.querySelector(".ask-top-r");
+      if (topR) topR.style.display = "none";
+      const scopeRow = document.querySelector(".ask-scope-row");
+      if (scopeRow) scopeRow.style.display = "none";
+    }
+    syncSynthUi();
+    syncContextBadges();
+
+    if (m.ready) {
+      const mc = m.media_counts || {};
+      const extra = (mc.image || 0) + (mc.pdf || 0) + (mc.pptx || 0) + (mc.video || 0);
+      pill.textContent = extra ? `${m.total_docs} 份·含 ${extra} 图文` : `${m.total_docs} 份`;
+      const nonZeroTypes = Object.values(mc).filter((n) => Number(n || 0) > 0).length;
+      const mediaRow = document.querySelector(".ask-media-row");
+      if (S.isGuest && mediaRow && nonZeroTypes <= 1) mediaRow.style.display = "none";
+      document.querySelectorAll(".ask-chip[data-media]").forEach((b) => {
+        const mt = b.dataset.media;
+        if (mt === "all") b.textContent = `全部 ${m.total_docs}`;
+        else {
+          const cnt = Number(mc[mt] || 0);
+          const base = MEDIA_LABELS[mt] || mt;
+          b.textContent = cnt > 0 ? `${base} ${cnt}` : base;
+          if (S.isGuest) b.style.display = cnt > 0 ? "" : "none";
+        }
+      });
+    } else {
+      pill.textContent = "整理中";
+    }
+    const qs = Array.isArray(m.suggested_questions) ? m.suggested_questions : [];
+    presetsEl.innerHTML = qs.map((q) => `<button type="button" class="ask-preset-btn" data-q="${esc(q)}">${esc(q)}</button>`).join("");
+    presetsEl.querySelectorAll("[data-q]").forEach((b) => {
+      b.addEventListener("click", () => { S.history = []; syncContextBadges(); input.value = b.dataset.q; runQuery(b.dataset.q); });
+    });
+  }
+
   async function loadMeta() {
+    let cachedSig = "";
+    const cached = await idbSub("get", "sub:ask-meta");
+    if (cached) {
+      cachedSig = JSON.stringify([cached.role, cached.ready, cached.total_docs, cached.llm_enabled, cached.suggested_questions]);
+      applyMeta(cached);
+    }
     try {
-      const r = await fetch("api/ask-vault/meta", { credentials: "same-origin" });
+      const bootP = window.__askMetaBoot || null;
+      window.__askMetaBoot = null;
+      const r = (bootP ? await bootP : null) || await fetch("api/ask-vault/meta", { credentials: "same-origin" });
       if (r.status === 401) { location.reload(); return; }
       const m = await r.json();
-      S.meta = m;
-      S.isGuest = m.role === "guest";
-      S.llmEnabled = Boolean(m.llm_enabled);
-      S.synthesize = S.llmEnabled;
-      if (S.isGuest) {
-        S.scope = "box";
-        document.title = "问灵感盒";
-        const titleEl = document.querySelector(".ask-title");
-        if (titleEl) titleEl.textContent = "问灵感盒";
-        const topR = document.querySelector(".ask-top-r");
-        if (topR) topR.style.display = "none";
-        const scopeRow = document.querySelector(".ask-scope-row");
-        if (scopeRow) scopeRow.style.display = "none";
-      }
-      syncSynthUi();
-      syncContextBadges();
-
-      if (m.ready) {
-        const mc = m.media_counts || {};
-        const extra = (mc.image || 0) + (mc.pdf || 0) + (mc.pptx || 0) + (mc.video || 0);
-        pill.textContent = extra ? `${m.total_docs} 份·含 ${extra} 图文` : `${m.total_docs} 份`;
-        const nonZeroTypes = Object.values(mc).filter((n) => Number(n || 0) > 0).length;
-        const mediaRow = document.querySelector(".ask-media-row");
-        if (S.isGuest && mediaRow && nonZeroTypes <= 1) mediaRow.style.display = "none";
-        document.querySelectorAll(".ask-chip[data-media]").forEach((b) => {
-          const mt = b.dataset.media;
-          if (mt === "all") b.textContent = `全部 ${m.total_docs}`;
-          else {
-            const cnt = Number(mc[mt] || 0);
-            const base = MEDIA_LABELS[mt] || mt;
-            b.textContent = cnt > 0 ? `${base} ${cnt}` : base;
-            if (S.isGuest) b.style.display = cnt > 0 ? "" : "none";
-          }
-        });
-      } else {
-        pill.textContent = "整理中";
-      }
-      const qs = Array.isArray(m.suggested_questions) ? m.suggested_questions : [];
-      presetsEl.innerHTML = qs.map((q) => `<button type="button" class="ask-preset-btn" data-q="${esc(q)}">${esc(q)}</button>`).join("");
-      presetsEl.querySelectorAll("[data-q]").forEach((b) => {
-        b.addEventListener("click", () => { S.history = []; syncContextBadges(); input.value = b.dataset.q; runQuery(b.dataset.q); });
-      });
+      idbSub("set", "sub:ask-meta", m);
+      const nextSig = JSON.stringify([m.role, m.ready, m.total_docs, m.llm_enabled, m.suggested_questions]);
+      if (nextSig !== cachedSig) applyMeta(m);
     } catch (_) {
-      pill.textContent = "连接异常";
+      if (!S.meta) pill.textContent = "连接异常";
     }
   }
 

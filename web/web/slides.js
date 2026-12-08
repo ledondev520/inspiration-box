@@ -21,6 +21,11 @@
     return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
+  function mediaUrl(rel) {
+    if (window.SBoxHelpers && window.SBoxHelpers.mediaUrl) return window.SBoxHelpers.mediaUrl(rel);
+    return `media/${encodeURIComponent(rel)}`;
+  }
+
   function openLightbox(pages, startIdx) {
     let idx = Math.max(0, Math.min(pages.length - 1, startIdx || 0));
     const el = document.createElement("div");
@@ -45,11 +50,14 @@
 
     function render() {
       const p = pages[idx];
-      img.src = `media/${encodeURIComponent(p.file)}`;
+      img.src = mediaUrl(p.file);
       img.alt = `第 ${p.page} 页`;
       cnt.textContent = `${idx + 1} / ${pages.length}`;
       prevBtn.disabled = idx <= 0;
       nextBtn.disabled = idx >= pages.length - 1;
+      [idx + 1, idx - 1].forEach((n) => {
+        if (n >= 0 && n < pages.length && window.SBoxPrefetch) window.SBoxPrefetch.decodeImage(mediaUrl(pages[n].file));
+      });
     }
     function close() {
       window.removeEventListener("keydown", onKey);
@@ -84,10 +92,10 @@
     const sec = document.createElement("section");
     sec.className = "media-card";
     const pdfBtn = slides.pdf
-      ? `<a class="icon-btn" href="media/${encodeURIComponent(slides.pdf)}" target="_blank" rel="noopener noreferrer" title="打开 PDF" aria-label="打开 PDF">${svg("ext", 15)}</a>`
+      ? `<a class="icon-btn" href="${mediaUrl(slides.pdf)}" target="_blank" rel="noopener noreferrer" title="打开 PDF" aria-label="打开 PDF">${svg("ext", 15)}</a>`
       : "";
     const pptxBtn = slides.pptx
-      ? `<a class="icon-btn" href="media/${encodeURIComponent(slides.pptx)}" download title="下载 PPTX" aria-label="下载 PPTX">${svg("download", 15)}</a>`
+      ? `<a class="icon-btn" href="${mediaUrl(slides.pptx)}" download title="下载 PPTX" aria-label="下载 PPTX">${svg("download", 15)}</a>`
       : "";
     sec.innerHTML = `
       <div class="media-head">
@@ -100,11 +108,14 @@
       </div>
       <div class="slides-stage">
         <div class="slides-track" data-slide-track>
-          ${pages.map((p, i) => `
+          ${pages.map((p, i) => {
+            const dim = (p.w && p.h) ? ` width="${Number(p.w)}" height="${Number(p.h)}"` : "";
+            return `
             <div class="slide-frame" data-slide-idx="${i}">
-              <img src="media/${encodeURIComponent(p.file)}" alt="第 ${p.page} 页" ${i < 2 ? 'decoding="async"' : 'loading="lazy" decoding="async"'}>
+              <img src="${mediaUrl(p.file)}"${dim} alt="第 ${p.page} 页" ${i < 2 ? 'decoding="async"' : 'loading="lazy" decoding="async"'}>
             </div>
-          `).join("")}
+          `;
+          }).join("")}
         </div>
         <button type="button" class="slide-nav-btn prev" data-slide-prev disabled aria-label="上一页">${svg("prev", 16)}</button>
         <button type="button" class="slide-nav-btn next" data-slide-next ${pages.length <= 1 ? "disabled" : ""} aria-label="下一页">${svg("next", 16)}</button>
@@ -134,8 +145,9 @@
           if (domImg && domImg.loading === "lazy") domImg.loading = "eager";
           if (!pages[n]._pre) {
             pages[n]._pre = true;
-            const im = new Image();
-            im.src = `media/${encodeURIComponent(pages[n].file)}`;
+            const u = mediaUrl(pages[n].file);
+            if (window.SBoxPrefetch) window.SBoxPrefetch.decodeImage(u);
+            else { const im = new Image(); im.decoding = "async"; im.src = u; }
           }
         }
       });
@@ -231,11 +243,11 @@
     sec.className = "media-card";
     const v = flow.video;
     const vidHtml = v && v.file
-      ? `<video class="video-el" controls playsinline preload="metadata"${v.poster ? ` poster="media/${encodeURIComponent(v.poster)}"` : ""} src="media/${encodeURIComponent(v.file)}"></video>`
+      ? `<video class="video-el" controls playsinline preload="metadata"${v.poster ? ` poster="${mediaUrl(v.poster)}"` : ""} src="${mediaUrl(v.file)}"></video>`
       : "";
     const imgsHtml = (flow.images || []).map((im) => `
-      <a class="art-item" href="media/${encodeURIComponent(im.file)}" target="_blank" rel="noopener noreferrer">
-        <img src="media/${encodeURIComponent(im.file)}" alt="${esc(im.label)}" loading="lazy" decoding="async">
+      <a class="art-item" href="${mediaUrl(im.file)}" target="_blank" rel="noopener noreferrer">
+        <img src="${mediaUrl(im.file)}" alt="${esc(im.label)}" loading="lazy" decoding="async">
         <span class="art-cap">${esc(im.label)}</span>
       </a>
     `).join("");

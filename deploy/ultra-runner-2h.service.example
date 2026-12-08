@@ -1,0 +1,22 @@
+[Unit]
+Description=Inspiration Box 24/7 Cloud Production Cycle (Isolated Background Worker)
+After=network-online.target surprise-box.service surprise-box-drive.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/ultra-runner/env
+WorkingDirectory=/var/lib/ultra-runner
+ExecStart=/opt/ultra-runner/.venv/bin/python3 /opt/ultra-runner/run_cloud_cycle.py
+TimeoutStartSec=3000
+
+# Strict resource isolation so heavy media/RAG builds never starve live web browsing
+# Apply the same [Service] directives as drop-ins to sibling timers:
+#   ultra-fresh-radar.service, ultra-deep-dispatcher.service, box-purge-dismissed.service
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=120%
+MemoryHigh=1200M
+MemoryMax=2G
+OOMPolicy=continue

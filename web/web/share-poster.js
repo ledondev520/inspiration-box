@@ -318,9 +318,10 @@
     const flowImg = it.flow_media && Array.isArray(it.flow_media.images) && it.flow_media.images[0] && it.flow_media.images[0].file;
     const coverFile = it.cover || flowImg || (it.video && it.video.poster) || (Array.isArray(it.images) && it.images[0] && it.images[0].file) || "";
     const slideCoverFile = (it.slides && Array.isArray(it.slides.pages) && it.slides.pages[0] && it.slides.pages[0].file) || "";
-    let img = coverFile ? await loadImage(`media/${encodeURIComponent(coverFile)}`) : null;
+    const mUrl = (f) => (H.mediaUrl ? H.mediaUrl(f) : `media/${encodeURIComponent(f)}`);
+    let img = coverFile ? await loadImage(mUrl(coverFile)) : null;
     if (img && img.naturalHeight > img.naturalWidth * 1.1 && slideCoverFile) {
-      const slideImg = await loadImage(`media/${encodeURIComponent(slideCoverFile)}`);
+      const slideImg = await loadImage(mUrl(slideCoverFile));
       if (slideImg && slideImg.naturalWidth >= slideImg.naturalHeight) img = slideImg;
     }
 
@@ -545,8 +546,16 @@
   let curShareUrl = "";
   let curShareText = "";
   let curPosterBlob = null;
+  let curPosterObjUrl = "";
   let curPosterFilename = "inspiration-box-share.png";
   let sheetBound = false;
+
+  function revokePosterUrl() {
+    if (curPosterObjUrl) {
+      try { URL.revokeObjectURL(curPosterObjUrl); } catch (_) {}
+      curPosterObjUrl = "";
+    }
+  }
 
   function ensureSheetBound(showToast, copyText, icon) {
     if (sheetBound) return;
@@ -637,12 +646,15 @@
 
     try {
       const canvas = await renderPosterCanvas(it, curShareUrl, { focus });
-      const dataUrl = canvas.toDataURL("image/png");
-      imgEl.src = dataUrl;
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      if (!blob) throw new Error("blob_failed");
+      revokePosterUrl();
+      curPosterBlob = blob;
+      curPosterObjUrl = URL.createObjectURL(blob);
+      imgEl.src = curPosterObjUrl;
       imgEl.alt = `${stitle} 分享海报`;
       imgEl.classList.remove("hidden");
       if (loadingEl) loadingEl.classList.add("hidden");
-      canvas.toBlob((blob) => { curPosterBlob = blob; }, "image/png");
     } catch (_) {
       if (loadingEl) loadingEl.textContent = "海报生成失败，可直接复制下方链接";
     }

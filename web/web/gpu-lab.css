@@ -22,6 +22,7 @@
   border-radius: 13px; border: 1px solid var(--line, var(--lab-line));
   background: var(--bg, var(--lab-bg)); transition: border-color .15s ease, background-color .15s ease;
   min-width: 0; max-width: 100%;
+  content-visibility: auto; contain-intrinsic-size: auto 96px;
 }
 .clip-row.playing { border-color: var(--lab-accent-bd); background: var(--lab-accent-bg); }
 .clip-play-btn {
@@ -49,7 +50,7 @@
 .clip-sp.sp-b { background: var(--lab-soft); color: var(--lab-muted); border: 1px solid var(--lab-line); }
 .clip-line { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .clip-prog { height: 3px; width: 100%; border-radius: 999px; background: var(--line, var(--lab-line)); overflow: hidden; margin-top: 2px; }
-.clip-prog-bar { height: 100%; width: 0%; background: var(--lab-accent); transition: width .12s linear; }
+.clip-prog-bar { height: 100%; width: 100%; background: var(--lab-accent); transform: scaleX(0); transform-origin: left center; will-change: transform; transition: transform .12s linear; }
 .clip-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .clip-ep-link { display: inline-flex; align-items: center; min-height: 40px; font-size: 12.5px; color: var(--lab-accent); text-decoration: none; font-weight: 600; }
 
@@ -237,4 +238,4 @@ body.lab-page {
 .vlm-top, .evo-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
 .vlm-name, .evo-title { font-size: 13.5px; font-weight: 700; color: var(--lab-ink); line-height: 1.4; overflow-wrap: anywhere; }
 .vlm-sub { font-size: 12px; color: var(--lab-accent); }
-.evo-item { padding: 10px 11px; border-radius: 11px; background: var(--lab-bg); border: 1px solid var(--lab-line); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.evo-item { padding: 10px 11px; border-radius: 11px; background: var(--lab-bg); border: 1px solid var(--lab-line); display: flex; flex-direction: column; gap: 4px; min-width: 0; content-visibility: auto; contain-intrinsic-size: auto 76px; }

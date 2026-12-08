@@ -16,6 +16,9 @@
           if (m) m.setAttribute("content", "#0e0e10");
         }
       } catch (e) {}
+      try {
+        window.__askMetaBoot = fetch("api/ask-vault/meta", { credentials: "same-origin" }).catch(function(){ return null; });
+      } catch (e) {}
     })();
   </script>
   <link rel="stylesheet" href="ask.css">
@@ -70,6 +73,6 @@
   </main>
 
   <div id="ask-toast" class="ask-toast" role="status" aria-live="polite"></div>
-  <script src="ask-page.js"></script>
+  <script src="ask-page.js" defer></script>
 </body>
 </html>

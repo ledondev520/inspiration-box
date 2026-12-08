@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-import ast
+import concurrent.futures
 import csv
 import datetime as dt
 import fcntl
@@ -14,11 +14,14 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import publish_extras  # type: ignore
 import publish_gpu_lab  # type: ignore
+import publish_precompute  # type: ignore
 
 try:
     import box_content_hygiene as _hygiene  # type: ignore
@@ -59,56 +62,9 @@ KEEP_HOT_VIDEO_RUNS = int(os.environ.get("SBOX_KEEP_HOT_VIDEO_RUNS", "3"))
 DRIVE_MEDIA_REMOTE = os.environ.get("SBOX_DRIVE_MEDIA_REMOTE", "gdrive:ai-workspace/surprise-box-media").strip().rstrip("/")
 COLD_ALWAYS_EXTS = frozenset({".pptx", ".pdf"})
 
-META_PREFIXES = (
-    "关联看板", "所属主题", "配套", "播客原声", "云端归档", "思维导图画布", "采集时间",
-    "投递时间", "口径声明", "原则标注", "抽样老笔记", "成片标题", "时长", "Drive 路径",
-    "云端渲染实耗", "NotebookLM", "音频路径", "原型文件", "题库文件", "信源", "来源",
-    "Google Drive", "*(上方", "（上方",
-)
-
-
-def split_frontmatter(text: str) -> tuple[dict, str]:
-    if not text.startswith("---\n"):
-        return {}, text
-    end = text.find("\n---\n", 4)
-    if end == -1:
-        return {}, text
-    raw_fm = text[4:end]
-    body = text[end + 5:].lstrip("\n")
-    meta: dict[str, str] = {}
-    for line in raw_fm.splitlines():
-        m = re.match(r"^([a-zA-Z0-9_-]+):\s*(.*)$", line.strip())
-        if m:
-            val = m.group(2).strip().strip('"').strip("'")
-            meta[m.group(1)] = val
-    return meta, body
-
-
-def extract_summary(fm: dict, body: str) -> str:
-    if fm.get("summary") and len(fm["summary"].strip()) >= 12:
-        s = fm["summary"].strip().replace("`", "")
-        return s[:180] + ("..." if len(s) > 180 else "")
-
-    clean_lines = []
-    for line in body.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#") or s.startswith("---") or s.startswith("|") or s.startswith("```"):
-            continue
-        s = re.sub(r"^[-*>\d.\s]+", "", s)
-        if any(s.startswith(p) for p in META_PREFIXES):
-            continue
-        s = re.sub(r"!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]", "", s)
-        s = re.sub(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]", lambda m: m.group(2) or m.group(1), s)
-        s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
-        s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)
-        s = s.replace("`", "").strip("*")
-        s = re.sub(r"\s+", " ", s).strip()
-        if len(s) >= 20 and not s.startswith("素材/") and not s.startswith("00-每日惊喜盒/"):
-            clean_lines.append(s)
-        if len(" ".join(clean_lines)) >= 150:
-            break
-    summary = " ".join(clean_lines)
-    return summary[:168] + ("..." if len(summary) > 168 else "")
+META_PREFIXES = publish_precompute.META_PREFIXES
+split_frontmatter = publish_precompute.split_frontmatter
+extract_summary = publish_precompute.extract_summary
 
 
 def find_vault_file(rel_or_hint: str) -> Path | None:
@@ -124,47 +80,65 @@ def find_vault_file(rel_or_hint: str) -> Path | None:
     return None
 
 
+_RUN_TAG_RE = publish_precompute._RUN_TAG_RE
+FolderRunIndex = publish_precompute.FolderRunIndex
+
+
 def find_by_run_pattern(folder: Path, run_num: int, suffix: str) -> list[Path]:
     if not folder.is_dir():
         return []
-    tag = f"r{run_num:02d}"
-    return [p for p in sorted(folder.iterdir()) if p.is_file() and p.suffix.lower() == suffix.lower() and tag in p.name.lower()]
+    suf = suffix.lower()
+    return [
+        p for p in sorted(folder.iterdir())
+        if p.is_file() and p.suffix.lower() == suf
+        and any(int(m.group(1)) == run_num for m in _RUN_TAG_RE.finditer(p.name.lower()))
+    ]
 
 
 DURATION_CACHE_PATH = VIDEO_CACHE_DIR / "durations.json"
-_DURATION_CACHE: dict[str, int] | None = None
+LQIP_CACHE_PATH = VIDEO_CACHE_DIR / "lqip_cache.json"
+_DURATION_CACHE: dict[str, Any] | None = None
+_DURATION_DIRTY = False
+_DURATION_LOCK = threading.Lock()
 
 
-def probe_duration_sec(media_path: Path) -> int:
+def _get_duration_cache() -> dict[str, Any]:
     global _DURATION_CACHE
-    if not media_path.is_file():
-        return 0
     if _DURATION_CACHE is None:
         try:
             _DURATION_CACHE = json.loads(DURATION_CACHE_PATH.read_text(encoding="utf-8")) if DURATION_CACHE_PATH.exists() else {}
         except Exception:
             _DURATION_CACHE = {}
-    st = media_path.stat()
-    key = f"{media_path.name}:{st.st_size}:{int(st.st_mtime)}"
-    if key in _DURATION_CACHE:
-        return int(_DURATION_CACHE[key])
-    ffprobe = shutil.which("ffprobe")
-    if not ffprobe:
-        return 0
-    try:
-        res = subprocess.run(
-            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(media_path)],
-            capture_output=True, text=True, timeout=15,
+    return _DURATION_CACHE
+
+
+def flush_duration_cache() -> None:
+    global _DURATION_DIRTY
+    with _DURATION_LOCK:
+        if not _DURATION_DIRTY or _DURATION_CACHE is None:
+            return
+        VIDEO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        publish_precompute.write_bytes_if_changed(
+            DURATION_CACHE_PATH,
+            (json.dumps(_DURATION_CACHE, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
         )
-        if res.returncode == 0 and res.stdout.strip():
-            val = max(0, int(round(float(res.stdout.strip()))))
-            _DURATION_CACHE[key] = val
-            VIDEO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            DURATION_CACHE_PATH.write_text(json.dumps(_DURATION_CACHE, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            return val
-    except Exception:
-        pass
-    return 0
+        _DURATION_DIRTY = False
+
+
+def probe_media_info(media_path: Path) -> tuple[int, int, int]:
+    global _DURATION_DIRTY
+    if not media_path.is_file():
+        return 0, 0, 0
+    with _DURATION_LOCK:
+        cache = _get_duration_cache()
+        dur, w, h, dirty = publish_precompute.probe_media_meta(media_path, cache)
+        if dirty:
+            _DURATION_DIRTY = True
+        return dur, w, h
+
+
+def probe_duration_sec(media_path: Path) -> int:
+    return probe_media_info(media_path)[0]
 
 
 def ensure_video_poster(video_path: Path, run_num: int) -> Path | None:
@@ -208,55 +182,12 @@ def load_visuals_map() -> dict:
         return {}
 
 
-def parse_inline_visual(body: str) -> dict | None:
-    m = re.search(r"<!--\s*box-visual:\s*(\{[\s\S]*?\})\s*-->", body)
-    if not m:
-        return None
-    try:
-        data = json.loads(m.group(1))
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
-
-
-def auto_visual_fallback(slot: str, topic: str, summary: str, body: str) -> dict:
-    pillar_map = {"A": "money", "B": "ai", "C": "decision", "D": "decision", "E": "ai", "F": "ai"}
-    bullets = []
-    for line in body.splitlines():
-        s = line.strip()
-        if re.match(r"^(?:[-*]|\d+\.)\s+\*\*", s):
-            clean = re.sub(r"^(?:[-*]|\d+\.)\s+", "", s).replace("**", "").replace("`", "").strip()
-            if 12 <= len(clean) <= 120:
-                bullets.append(clean[:65])
-        if len(bullets) >= 3:
-            break
-    if not bullets and summary:
-        bullets = [summary[:68]]
-    return {
-        "pillar": pillar_map.get(slot, "ai"),
-        "short_title": topic[:34],
-        "for_you_one": (bullets[0] if bullets else summary)[:48],
-        "share_hook": (summary or (bullets[0] if bullets else topic))[:78],
-        "for_you": bullets[:3],
-        "card_stat": None,
-        "kpis": [],
-        "chart": None,
-    }
+parse_inline_visual = publish_precompute.parse_inline_visual
+auto_visual_fallback = publish_precompute.auto_visual_fallback
 
 
 def _sanitize_visual(vis: dict, topic: str) -> dict:
-    if not _hygiene or not isinstance(vis, dict):
-        return vis
-    out = dict(vis)
-    if out.get("short_title"):
-        out["short_title"] = _hygiene.clean_human_title(str(out["short_title"])) or str(out["short_title"])
-    if out.get("for_you_one"):
-        out["for_you_one"] = _hygiene.strip_emoji_and_latex(str(out["for_you_one"])).strip()
-    if out.get("share_hook"):
-        out["share_hook"] = _hygiene.strip_emoji_and_latex(str(out["share_hook"])).strip()[:110]
-    if isinstance(out.get("for_you"), list):
-        out["for_you"] = [_hygiene.strip_emoji_and_latex(str(x)).strip() for x in out["for_you"] if str(x or "").strip()]
-    return out
+    return publish_precompute.sanitize_visual(vis, _hygiene)
 
 
 def stage_image(src: Path, media_dir: Path, stem: str) -> str:
@@ -422,6 +353,13 @@ def copy_if_changed(src: Path, dst: Path) -> None:
     os.chmod(dst, 0o644)
 
 
+def _is_already_cold(out_name: str, src_size: int, is_hot: bool, cold_index: dict[str, dict]) -> bool:
+    if not OFFLOAD_COLD or is_hot:
+        return False
+    rec = cold_index.get(out_name)
+    return isinstance(rec, dict) and int(rec.get("size_bytes") or 0) == src_size and src_size > 0
+
+
 def build_stage() -> dict:
     if not STATE_PATH.exists():
         raise FileNotFoundError(f"State file not found: {STATE_PATH}")
@@ -435,16 +373,36 @@ def build_stage() -> dict:
     flow_index = _read_json_safe(KIT_DIR / "flow_media_manifest.json") or {}
     cold_index = load_cold_index()
     cold_updates: dict[str, dict] = {}
+    prev_manifest = _read_json_safe(STAGE_DIR / "manifest.json")
+    prev_gpu_lab = _read_json_safe(STAGE_DIR / "gpu-lab.json")
+    lqip_cache: dict[str, str] = _read_json_safe(LQIP_CACHE_PATH) or {}
+    if not isinstance(lqip_cache, dict):
+        lqip_cache = {}
+    lqip_dirty = False
 
     media_dir = STAGE_DIR / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
     wanted_media: set[str] = set()
+    wanted_thumbs: set[str] = set()
 
-    # Pre-render all-page PDF slide JPEGs in parallel (cached in VIDEO_CACHE_DIR/slides/rXX/)
+    # Single-pass O(M) directory index across all vault subfolders
+    img_folder = BOX_FOLDER / "图卡"
+    audio_folder = BOX_FOLDER / "音频"
+    video_folder = BOX_FOLDER / "视频"
+    proto_folder = BOX_FOLDER / "原型"
+    quiz_folder = BOX_FOLDER / "题库"
+    src_folder = BOX_FOLDER / "素材"
+    fidx = FolderRunIndex([BOX_FOLDER, img_folder, audio_folder, video_folder, proto_folder, quiz_folder, src_folder])
+
+    all_rns = sorted({int(r.get("run_number") or 0) for r in runs if int(r.get("run_number") or 0) > 0}, reverse=True)
+    hot_mp3_runs = set(all_rns[: max(1, KEEP_HOT_MP3_RUNS)])
+    hot_vid_runs = set(all_rns[: max(0, KEEP_HOT_VIDEO_RUNS)])
+
+    # Pre-render all-page PDF slide WebPs in parallel (cached in VIDEO_CACHE_DIR/slides/rXX/)
     pdf_tasks: list[tuple[int, Path]] = []
     for r in runs:
         rn = int(r["run_number"])
-        pdfs = find_by_run_pattern(BOX_FOLDER / "图卡", rn, ".pdf")
+        pdfs = fidx.find(img_folder, rn, ".pdf")
         if pdfs:
             pdf_tasks.append((rn, pdfs[0]))
     rendered_slides_map = publish_extras.render_slides_batch(pdf_tasks, VIDEO_CACHE_DIR)
@@ -513,27 +471,24 @@ def build_stage() -> dict:
             "pptx": None,
             "data_table": None,
             "sources": [],
+            "video_w": 0,
+            "video_h": 0,
         }
 
-        canvas_hits = find_by_run_pattern(BOX_FOLDER, run_num, ".canvas")
+        canvas_hits = fidx.find(BOX_FOLDER, run_num, ".canvas")
         if canvas_hits:
             cpath = canvas_hits[0]
             out_name = f"{tag}-mindmap.canvas"
             copy_if_changed(cpath, media_dir / out_name)
             wanted_media.add(out_name)
             try:
-                cdata = json.loads(cpath.read_text(encoding="utf-8"))
-                ncount = len(cdata.get("nodes", []))
+                ncount = len(json.loads(cpath.read_text(encoding="utf-8")).get("nodes", []))
             except Exception:
                 ncount = 0
             item["canvas"] = {"file": out_name, "name": cpath.name, "node_count": ncount}
 
-        audio_hits = find_by_run_pattern(BOX_FOLDER / "音频", run_num, ".mp3")
-        main_audio_hits = sorted(
-            (p for p in audio_hits if not _is_audio_clip(p)),
-            key=_audio_priority_key,
-            reverse=True,
-        )
+        audio_hits = fidx.find(audio_folder, run_num, ".mp3")
+        main_audio_hits = sorted((p for p in audio_hits if not _is_audio_clip(p)), key=_audio_priority_key, reverse=True)
         clip_audio_hits = [p for p in audio_hits if _is_audio_clip(p)]
         drive_audio = fm.get("podcast_link", "")
         if not drive_audio:
@@ -543,17 +498,28 @@ def build_stage() -> dict:
         primary_audio = main_audio_hits[0] if main_audio_hits else (audio_hits[0] if audio_hits else None)
         audio_out_name = f"{tag}-podcast.mp3"
         if primary_audio:
-            stage_audio(primary_audio, media_dir, audio_out_name)
-            wanted_media.add(audio_out_name)
-            staged_mp3 = media_dir / audio_out_name
-            item["audio"] = {
-                "file": audio_out_name,
-                "name": primary_audio.name,
-                "duration_sec": probe_duration_sec(primary_audio),
-                "size_bytes": staged_mp3.stat().st_size if staged_mp3.is_file() else primary_audio.stat().st_size,
-                "drive_url": drive_audio,
-            }
-            cold_updates[audio_out_name] = dict(item["audio"])
+            aud_dur = probe_duration_sec(primary_audio)
+            if _is_already_cold(audio_out_name, primary_audio.stat().st_size, run_num in hot_mp3_runs, cold_index):
+                ca = cold_index[audio_out_name]
+                item["audio"] = {
+                    "file": audio_out_name,
+                    "name": primary_audio.name,
+                    "duration_sec": aud_dur or int(ca.get("duration_sec") or 0),
+                    "size_bytes": int(ca.get("size_bytes") or primary_audio.stat().st_size),
+                    "drive_url": drive_audio or str(ca.get("drive_url") or ""),
+                }
+            else:
+                stage_audio(primary_audio, media_dir, audio_out_name)
+                wanted_media.add(audio_out_name)
+                staged_mp3 = media_dir / audio_out_name
+                item["audio"] = {
+                    "file": audio_out_name,
+                    "name": primary_audio.name,
+                    "duration_sec": aud_dur,
+                    "size_bytes": staged_mp3.stat().st_size if staged_mp3.is_file() else primary_audio.stat().st_size,
+                    "drive_url": drive_audio,
+                }
+                cold_updates[audio_out_name] = dict(item["audio"])
         elif isinstance(cold_index.get(audio_out_name), dict):
             ca = dict(cold_index[audio_out_name])
             item["audio"] = {
@@ -565,7 +531,7 @@ def build_stage() -> dict:
             }
         clip_meta_list = clips_index.get(run_num) or []
         if not clip_meta_list:
-            per_run_cm = _read_json_safe(BOX_FOLDER / "音频" / f"R{run_num:02d}-clips-manifest.json")
+            per_run_cm = _read_json_safe(audio_folder / f"R{run_num:02d}-clips-manifest.json")
             if isinstance(per_run_cm, dict) and isinstance(per_run_cm.get("clips"), list):
                 clip_meta_list = per_run_cm["clips"]
         if not clip_audio_hits and clip_meta_list:
@@ -575,7 +541,7 @@ def build_stage() -> dict:
                 if not (str(cand) and cand.is_file()):
                     cname = Path(raw_cp).name if raw_cp else str(cm.get("name") or cm.get("filename") or "")
                     if cname:
-                        for cbase in (BOX_FOLDER / "音频", MEDIA_OUT_DIR / "audio"):
+                        for cbase in (audio_folder, MEDIA_OUT_DIR / "audio"):
                             alt = cbase / cname
                             if alt.is_file():
                                 cand = alt
@@ -596,16 +562,10 @@ def build_stage() -> dict:
             if _hygiene:
                 title = _hygiene.strip_emoji_and_latex(title).strip() or title
                 quote = _hygiene.strip_emoji_and_latex(quote).strip()
-            s_sec = meta_c.get("start_sec")
-            e_sec = meta_c.get("end_sec")
+            s_sec, e_sec = meta_c.get("start_sec"), meta_c.get("end_sec")
             dur = int(round(float(meta_c.get("duration_sec") or (meta_c.get("ffprobe") or {}).get("duration_sec") or probe_duration_sec(cpath))))
             item["audio_clips"].append({
-                "index": idx_c,
-                "file": clip_out,
-                "name": cpath.name,
-                "title": title,
-                "label": title,
-                "quote": quote,
+                "index": idx_c, "file": clip_out, "name": cpath.name, "title": title, "label": title, "quote": quote,
                 "start_sec": round(float(s_sec), 2) if isinstance(s_sec, (int, float)) else None,
                 "end_sec": round(float(e_sec), 2) if isinstance(e_sec, (int, float)) else None,
                 "start_ts": _fmt_mmss(s_sec, str(meta_c.get("start_ts") or "")),
@@ -613,7 +573,7 @@ def build_stage() -> dict:
                 "duration_sec": dur,
             })
 
-        proto_hits = find_by_run_pattern(BOX_FOLDER / "原型", run_num, ".html")
+        proto_hits = fidx.find(proto_folder, run_num, ".html")
         if proto_hits:
             ppath = proto_hits[0]
             out_name = f"{tag}-prototype.html"
@@ -627,7 +587,7 @@ def build_stage() -> dict:
             if m_dv:
                 drive_video = m_dv.group(1)
         video_path = None
-        local_vids = [p for p in find_by_run_pattern(BOX_FOLDER / "视频", run_num, ".mp4") if not publish_extras.is_flow_asset(p)]
+        local_vids = [p for p in fidx.find(video_folder, run_num, ".mp4") if not publish_extras.is_flow_asset(p)]
         if local_vids:
             video_path = local_vids[0]
         else:
@@ -636,54 +596,34 @@ def build_stage() -> dict:
                 video_path = pull_drive_video(m_rc.group(1), run_num)
         video_out_name = f"{tag}-video.mp4"
         if video_path:
-            copy_if_changed(video_path, media_dir / video_out_name)
-            wanted_media.add(video_out_name)
-            dur_sec = probe_duration_sec(video_path)
+            fs_vid = publish_precompute.ensure_mp4_faststart(video_path, VIDEO_CACHE_DIR)
+            dur_sec, vw, vh = probe_media_info(fs_vid)
+            item["video_w"], item["video_h"] = vw, vh
+            if not _is_already_cold(video_out_name, fs_vid.stat().st_size, run_num in hot_vid_runs, cold_index):
+                copy_if_changed(fs_vid, media_dir / video_out_name)
+                wanted_media.add(video_out_name)
             poster_name = ""
-            pfile = ensure_video_poster(video_path, run_num)
+            pfile = ensure_video_poster(fs_vid, run_num)
             if pfile:
                 poster_name = f"{tag}-poster{pfile.suffix.lower()}"
                 copy_if_changed(pfile, media_dir / poster_name)
                 wanted_media.add(poster_name)
-            item["video"] = {
-                "file": video_out_name,
-                "poster": poster_name,
-                "duration_sec": dur_sec,
-                "drive_url": drive_video,
-            }
-            staged_vid = media_dir / video_out_name
-            cold_updates[video_out_name] = {
-                **item["video"],
-                "size_bytes": staged_vid.stat().st_size if staged_vid.is_file() else video_path.stat().st_size,
-            }
+            item["video"] = {"file": video_out_name, "poster": poster_name, "duration_sec": dur_sec, "drive_url": drive_video}
+            cold_updates[video_out_name] = {**item["video"], "size_bytes": fs_vid.stat().st_size, "video_w": vw, "video_h": vh}
         elif isinstance(cold_index.get(video_out_name), dict):
             cv = dict(cold_index[video_out_name])
             poster_name = str(cv.get("poster") or "")
-            for pcand in (
-                VIDEO_CACHE_DIR / poster_name if poster_name else Path(""),
-                VIDEO_CACHE_DIR / f"{tag}-poster.webp",
-                VIDEO_CACHE_DIR / f"{tag}-poster.jpg",
-            ):
+            for pcand in (VIDEO_CACHE_DIR / f"{tag}-poster.webp", VIDEO_CACHE_DIR / poster_name if poster_name else Path(""), VIDEO_CACHE_DIR / f"{tag}-poster.jpg"):
                 if str(pcand) and pcand.is_file():
-                    poster_name = pcand.name
-                    copy_if_changed(pcand, media_dir / poster_name)
+                    poster_name = publish_extras.stage_image_fast(pcand, media_dir, f"{tag}-poster", copy_if_changed, max_px_override=540, quality_override=75)
                     wanted_media.add(poster_name)
                     break
-            item["video"] = {
-                "file": video_out_name,
-                "poster": poster_name,
-                "duration_sec": int(cv.get("duration_sec") or 0),
-                "drive_url": str(cv.get("drive_url") or drive_video),
-            }
+            item["video_w"], item["video_h"] = int(cv.get("video_w") or 0), int(cv.get("video_h") or 0)
+            item["video"] = {"file": video_out_name, "poster": poster_name, "duration_sec": int(cv.get("duration_sec") or 0), "drive_url": str(cv.get("drive_url") or drive_video)}
         elif drive_video:
-            item["video"] = {
-                "file": "",
-                "poster": "",
-                "duration_sec": 0,
-                "drive_url": drive_video,
-            }
+            item["video"] = {"file": "", "poster": "", "duration_sec": 0, "drive_url": drive_video}
 
-        json_hits = find_by_run_pattern(BOX_FOLDER / "题库", run_num, ".json") + find_by_run_pattern(BOX_FOLDER, run_num, ".json")
+        json_hits = fidx.find(quiz_folder, run_num, ".json") + fidx.find(BOX_FOLDER, run_num, ".json")
         for jpath in json_hits:
             try:
                 jdata = json.loads(jpath.read_text(encoding="utf-8"))
@@ -693,10 +633,7 @@ def build_stage() -> dict:
                 cleaned_fc = clean_flashcards_payload(jdata)
                 if cleaned_fc:
                     out_name = f"{tag}-flashcards.json"
-                    dst_fc = media_dir / out_name
-                    fc_text = json.dumps(cleaned_fc, ensure_ascii=False, indent=2) + "\n"
-                    if not dst_fc.is_file() or dst_fc.read_text(encoding="utf-8", errors="ignore") != fc_text:
-                        dst_fc.write_text(fc_text, encoding="utf-8")
+                    publish_precompute.write_bytes_if_changed(media_dir / out_name, publish_precompute.compact_json_bytes(cleaned_fc))
                     wanted_media.add(out_name)
                     item["flashcards"] = {"file": out_name, "name": jpath.name, "count": len(cleaned_fc["cards"])}
                     continue
@@ -706,53 +643,29 @@ def build_stage() -> dict:
                 wanted_media.add(out_name)
                 item["quiz"] = {"file": out_name, "name": jpath.name, "question_count": len(jdata.get("questions", []))}
 
-        img_folder = BOX_FOLDER / "图卡"
-        pdf_out_name = f"{tag}-slides.pdf"
-        pdf_hits = find_by_run_pattern(img_folder, run_num, ".pdf")
-        if pdf_hits:
-            pdfp = pdf_hits[0]
-            copy_if_changed(pdfp, media_dir / pdf_out_name)
-            wanted_media.add(pdf_out_name)
-            item["pdf"] = {"file": pdf_out_name, "name": pdfp.name}
-            staged_pdf = media_dir / pdf_out_name
-            cold_updates[pdf_out_name] = {
-                **item["pdf"],
-                "size_bytes": staged_pdf.stat().st_size if staged_pdf.is_file() else pdfp.stat().st_size,
-            }
-        elif isinstance(cold_index.get(pdf_out_name), dict):
-            cpdf = cold_index[pdf_out_name]
-            item["pdf"] = {"file": pdf_out_name, "name": str(cpdf.get("name") or pdf_out_name)}
-
-        pptx_out_name = f"{tag}-slides.pptx"
-        pptx_hits = find_by_run_pattern(img_folder, run_num, ".pptx")
-        if pptx_hits:
-            pptxp = pptx_hits[0]
-            copy_if_changed(pptxp, media_dir / pptx_out_name)
-            wanted_media.add(pptx_out_name)
-            item["pptx"] = {"file": pptx_out_name, "name": pptxp.name}
-            staged_pptx = media_dir / pptx_out_name
-            cold_updates[pptx_out_name] = {
-                **item["pptx"],
-                "size_bytes": staged_pptx.stat().st_size if staged_pptx.is_file() else pptxp.stat().st_size,
-            }
-        elif isinstance(cold_index.get(pptx_out_name), dict):
-            cpptx = cold_index[pptx_out_name]
-            item["pptx"] = {"file": pptx_out_name, "name": str(cpptx.get("name") or pptx_out_name)}
+        for ext_k, ext_s, out_tpl in (("pdf", ".pdf", f"{tag}-slides.pdf"), ("pptx", ".pptx", f"{tag}-slides.pptx")):
+            hits = fidx.find(img_folder, run_num, ext_s)
+            if hits:
+                fp = hits[0]
+                sz = fp.stat().st_size
+                if not _is_already_cold(out_tpl, sz, False, cold_index):
+                    copy_if_changed(fp, media_dir / out_tpl)
+                    wanted_media.add(out_tpl)
+                item[ext_k] = {"file": out_tpl, "name": fp.name}
+                cold_updates[out_tpl] = {**item[ext_k], "size_bytes": sz}
+            elif isinstance(cold_index.get(out_tpl), dict):
+                item[ext_k] = {"file": out_tpl, "name": str(cold_index[out_tpl].get("name") or out_tpl)}
 
         slide_pages = rendered_slides_map.get(run_num) or publish_extras.load_cached_slides(run_num, VIDEO_CACHE_DIR)
         item["slides"] = publish_extras.stage_slides_for_item(
-            run_num,
-            slide_pages,
-            media_dir,
-            wanted_media,
-            copy_if_changed,
+            run_num, slide_pages, media_dir, wanted_media, copy_if_changed,
             pdf_file=(item["pdf"]["file"] if item["pdf"] else ""),
             pptx_file=(item["pptx"]["file"] if item["pptx"] else ""),
         )
 
         img_hits = []
         for ext in (".png", ".jpg", ".jpeg", ".webp"):
-            img_hits.extend(find_by_run_pattern(img_folder, run_num, ext))
+            img_hits.extend(fidx.find(img_folder, run_num, ext))
         for idx_i, ipath in enumerate(sorted(img_hits), 1):
             if publish_extras.is_flow_asset(ipath):
                 continue
@@ -764,18 +677,12 @@ def build_stage() -> dict:
             item["images"].append({"file": out_name, "label": label or ipath.stem})
 
         item["flow_media"] = publish_extras.stage_flow_media_for_item(
-            run_num,
-            BOX_FOLDER,
-            media_dir,
-            wanted_media,
-            stage_image,
-            copy_if_changed,
-            _ensure_generic_poster,
-            probe_duration_sec,
-            flow_index,
-            cold_index=cold_index,
-            cold_updates=cold_updates,
-            cache_dir=VIDEO_CACHE_DIR,
+            run_num, BOX_FOLDER, media_dir, wanted_media, stage_image, copy_if_changed,
+            _ensure_generic_poster, probe_duration_sec, flow_index,
+            cold_index=cold_index, cold_updates=cold_updates, cache_dir=VIDEO_CACHE_DIR,
+            img_candidates=fidx.all_for_run(img_folder, run_num),
+            vid_candidates=fidx.all_for_run(video_folder, run_num),
+            skip_cold_copy=(OFFLOAD_COLD and run_num not in hot_vid_runs),
         )
         flow_cover = ""
         if isinstance(item["flow_media"], dict):
@@ -786,7 +693,7 @@ def build_stage() -> dict:
         item["cover"] = flow_cover or vid_poster
         item["cover_source"] = "flow" if flow_cover else ("video" if vid_poster else "")
 
-        csv_hits = find_by_run_pattern(BOX_FOLDER / "素材", run_num, ".csv")
+        csv_hits = fidx.find(src_folder, run_num, ".csv")
         if csv_hits:
             csvp = csv_hits[0]
             try:
@@ -801,15 +708,48 @@ def build_stage() -> dict:
             except Exception:
                 pass
 
-        src_hits = find_by_run_pattern(BOX_FOLDER / "素材", run_num, ".md")
-        for sp in src_hits[:6]:
+        for sp in fidx.find(src_folder, run_num, ".md")[:6]:
             _, sbody = split_frontmatter(sp.read_text(encoding="utf-8", errors="replace"))
             item["sources"].append({"title": sp.stem, "markdown": sbody[:18000]})
 
         items.append(item)
 
+    # Generate 480w WebP cover thumbnails, 24w LQIP data URIs, and cover dimensions in parallel
+    cover_targets = [it for it in items if it.get("cover")]
+    if cover_targets:
+        lqip_lock = threading.Lock()
+        def _build_cov(it: dict) -> tuple[dict, dict, str, bool]:
+            cpath = media_dir / str(it["cover"])
+            with lqip_lock:
+                snap = dict(lqip_cache)
+            meta_v, tname, dirty_v = publish_precompute.ensure_cover_variants(cpath, media_dir, VIDEO_CACHE_DIR, copy_if_changed, snap)
+            if dirty_v:
+                with lqip_lock:
+                    lqip_cache.update(snap)
+            return it, meta_v, tname, dirty_v
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(cover_targets))) as pool:
+            for it, meta_v, tname, dirty_v in pool.map(_build_cov, cover_targets):
+                it.update(meta_v)
+                if tname:
+                    wanted_thumbs.add(tname)
+                if dirty_v:
+                    lqip_dirty = True
+    for it in items:
+        it.setdefault("cover_thumb", "")
+        it.setdefault("cover_lqip", "")
+        it.setdefault("cover_w", 0)
+        it.setdefault("cover_h", 0)
+        publish_precompute.enrich_item_metadata(it)
+
     # Build GPU Lab exhibition data & Midterm bundle BEFORE stale cleanup.
     gpu_lab = build_gpu_lab_payload(items, media_dir, wanted_media, cold_index=cold_index, cold_updates=cold_updates)
+    if isinstance(prev_gpu_lab, dict):
+        gl_hash_cur = publish_precompute.sha256_bytes(publish_precompute.compact_json_bytes({k: v for k, v in gpu_lab.items() if k != "updated_at"}))
+        gl_hash_prev = publish_precompute.sha256_bytes(publish_precompute.compact_json_bytes({k: v for k, v in prev_gpu_lab.items() if k != "updated_at"}))
+        if gl_hash_cur == gl_hash_prev and prev_gpu_lab.get("updated_at"):
+            gpu_lab["updated_at"] = prev_gpu_lab["updated_at"]
+
     midterm_meta = publish_extras.stage_midterm_bundle(
         BOX_FOLDER, STAGE_DIR, media_dir, wanted_media, len(items),
         stage_audio, stage_image, copy_if_changed, probe_duration_sec,
@@ -819,13 +759,13 @@ def build_stage() -> dict:
         cold_updates[str(midterm_meta["audio"]["file"])] = dict(midterm_meta["audio"])
     elif not midterm_meta.get("audio") and isinstance(cold_index.get("midterm-podcast.mp3"), dict):
         midterm_meta["audio"] = dict(cold_index["midterm-podcast.mp3"])
-    (STAGE_DIR / ".cold_staged_meta.json").write_text(json.dumps(cold_updates, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    publish_precompute.write_bytes_if_changed(
+        STAGE_DIR / ".cold_staged_meta.json",
+        publish_precompute.compact_json_bytes(cold_updates),
+    )
 
-    for old_f in media_dir.iterdir():
-        if old_f.is_file() and old_f.name not in wanted_media:
-            old_f.unlink(missing_ok=True)
+    publish_precompute.cleanup_stale_media(media_dir, wanted_media, wanted_thumbs)
 
-    # Sync full-vault GPU semantic starmap (prefer lightweight SWR Web shell) + private starmap_data.json + RAG bundle into stage root.
     sm_web_shell = KIT_DIR / "colab_starmap_out" / "starmap.html"
     sm_html_src = sm_web_shell if sm_web_shell.is_file() else STARMAP_HTML_PATH
     if sm_html_src.is_file():
@@ -846,7 +786,7 @@ def build_stage() -> dict:
     rag_meta = publish_gpu_lab.stage_vault_rag_bundle(
         STAGE_DIR, copy_if_changed, eval_dir=EVAL_RESULTS_DIR,
         vlm_index_path=VLM_OUT_DIR / "vault_visual_index.json",
-        manifest_items=items, gpu_lab=gpu_lab,
+        manifest_items=items, gpu_lab=gpu_lab, vault_root=VAULT_ROOT,
     )
     anth_json_src = KIT_DIR / "box_anthology.json"
     anth_html_src = BOX_FOLDER / "原型" / "00-36期灵感盒典藏年鉴.html"
@@ -854,7 +794,11 @@ def build_stage() -> dict:
         copy_if_changed(anth_json_src, STAGE_DIR / "anthology.json")
     if anth_html_src.is_file():
         copy_if_changed(anth_html_src, STAGE_DIR / "anthology-offline.html")
-    (STAGE_DIR / "gpu-lab.json").write_text(json.dumps(gpu_lab, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    publish_precompute.write_bytes_if_changed(
+        STAGE_DIR / "gpu-lab.json",
+        publish_precompute.compact_json_bytes(gpu_lab),
+        precompress=True,
+    )
 
     manifest = {
         "meta": {
@@ -872,7 +816,11 @@ def build_stage() -> dict:
         },
         "items": items,
     }
-    (STAGE_DIR / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    publish_precompute.write_split_artifacts(STAGE_DIR, manifest, items, prev_manifest=prev_manifest)
+    flush_duration_cache()
+    if lqip_dirty:
+        VIDEO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        publish_precompute.write_bytes_if_changed(LQIP_CACHE_PATH, publish_precompute.compact_json_bytes(lqip_cache))
     return manifest
 
 
@@ -949,15 +897,9 @@ def sync_to_vps(force: bool = False) -> None:
             dest = f"{REMOTE_DIR}/" if LOCAL_PUBLISH else f"{REMOTE_HOST}:{REMOTE_DIR}/"
             if LOCAL_PUBLISH:
                 Path(REMOTE_DIR).mkdir(parents=True, exist_ok=True)
-            cmd = [
-                "rsync", "-rlpzt", "--delete",
-                *(["--delete-excluded"] if exclude_args else []),
-                "--exclude", ".cold_*",
-                *exclude_args,
-                "--chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r",
-                f"{STAGE_DIR}/",
-                dest,
-            ]
+            cmd = publish_precompute.build_rsync_cmd(
+                STAGE_DIR, dest, local_publish=LOCAL_PUBLISH, exclude_args=exclude_args,
+            )
             subprocess.run(cmd, check=True)
             if LOCAL_PUBLISH and offloaded_names:
                 for n in offloaded_names:
@@ -973,6 +915,7 @@ def sync_to_vps(force: bool = False) -> None:
 
 
 def main() -> int:
+    publish_precompute.lower_process_priority()
     p = argparse.ArgumentParser(description="Stage and publish 00-每日惊喜盒 to example.com/box/")
     p.add_argument("--stage-only", action="store_true", help="Build local stage without syncing to VPS")
     p.add_argument("--force", action="store_true", help="Bypass remote anti-regression guard (use with care)")

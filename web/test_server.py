@@ -58,7 +58,17 @@ def main() -> int:
             "BOX_SYNC_TOKEN": "sync-secret-99",
             "BOX_SESSION_SECRET": "hmac-secret-99",
         })
-        proc = subprocess.Popen([sys.executable, str(SERVER)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        boot_code = (
+            "import sys; sys.path.insert(0, %r); "
+            "import link_parser as lp, spark_expand as se, server; "
+            "_orig_safe = lp.is_safe_public_url; "
+            "_STUB_HOSTS = ('example.com', 'x.com', 'twitter.com', 'mp.weixin.qq.com'); "
+            "lp.is_safe_public_url = (lambda u: (True, '') if any(h in u for h in _STUB_HOSTS) else _orig_safe(u)); "
+            "se._is_safe_public_url = lp.is_safe_public_url; "
+            "se._fetch_public_text = (lambda u: ('stub', 'stub content for test', False, '') if any(h in u for h in _STUB_HOSTS) else lp.fetch_public_text(u)); "
+            "sys.exit(server.main())"
+        ) % str(SERVER.parent)
+        proc = subprocess.Popen([sys.executable, "-c", boot_code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             base = "http://127.0.0.1:18899"
             for _ in range(30):
@@ -460,13 +470,15 @@ def main() -> int:
             })
             dr_res = json.loads(dr_raw)
             assert code == 200 and dr_res["ok"] is True and dr_res["scenario_q"], dr_res
-            # Bundler includes ai-assist.js
+            # Bundler splits core js (detail-helpers/offline-detail/cache-store/prefetch) vs js-extra (ai-assist.js)
             import bundle_routes as _br
             _web_d = Path(__file__).resolve().parent / "web"
             _idx_b, _, _, _, _ = _br.render_bundled_index(_web_d)
-            assert b"ai-assist.js" not in _idx_b and b"bundle.js?v=" in _idx_b
+            assert b"ai-assist.js" not in _idx_b and b"bundle.js?v=" in _idx_b and b"bundle-extra.js?v=" in _idx_b
             _js_b, _, _ = _br.get_bundle(_web_d, "js")
-            assert b"/* === ai-assist.js === */" in _js_b
+            _js_ex, _, _ = _br.get_bundle(_web_d, "js-extra")
+            assert b"/* === detail-helpers.js === */" in _js_b and b"/* === offline-detail.js === */" in _js_b
+            assert b"/* === ai-assist.js === */" in _js_ex and b"/* === ai-assist.js === */" not in _js_b
 
             # 12e. Day-0 manifest auto-folding, thin non-text shell damping, daily-news damping, usage_today meta
             import rag_index as _ri
@@ -650,9 +662,12 @@ def main() -> int:
             c_cp, h_cp, _ = req(f"{base}/api/spark/capsules", headers={"Cookie": cookie, "Accept-Encoding": "gzip"})
             assert c_cp == 200 and h_cp.get("ETag")
             assert req(f"{base}/api/spark/capsules", headers={"Cookie": cookie, "If-None-Match": h_cp["ETag"]})[0] == 304
-            # Behind HTTPS reverse proxy accepting br, server defers compression so Nginx Brotli wins
+            # Default BOX_NGINX_BROTLI=0: never send uncompressed big bodies even when X-Forwarded-Proto + br are present
             c_br, h_br, raw_br = req(f"{base}/api/box", headers={"Cookie": cookie, "Accept-Encoding": "gzip, br", "X-Forwarded-Proto": "https"})
-            assert c_br == 200 and h_br.get("Content-Encoding") is None and json.loads(raw_br)["items"], h_br
+            enc_br = (h_br.get("Content-Encoding") or "").lower()
+            assert c_br == 200 and enc_br in ("br", "gzip"), (c_br, h_br)
+            if enc_br == "gzip":
+                assert json.loads(gzip.decompress(raw_br))["items"]
 
             # 16. Mobile quick-feed Bearer API (/api/spark/quick) + owner-only iOS Shortcut install (/api/shortcut/install)
             assert req(f"{base}/api/spark/quick", "POST", body={"text": "unauth"})[0] == 401
@@ -791,11 +806,53 @@ def main() -> int:
                 ],
             }, ensure_ascii=False), encoding="utf-8")
             assert req(f"{base}/api/radar/aihot")[0] == 401
-            c_ah_o, _, b_ah_o = req(f"{base}/api/radar/aihot", headers={"Cookie": cookie})
+            c_ah_o, h_ah_o, b_ah_o = req(f"{base}/api/radar/aihot", headers={"Cookie": cookie})
             j_ah_o = json.loads(b_ah_o)
-            assert c_ah_o == 200 and j_ah_o["ok"] is True and len(j_ah_o["items"]) == 2 and j_ah_o["items"][0]["queued"] is False, j_ah_o
+            assert c_ah_o == 200 and h_ah_o.get("ETag") and j_ah_o["ok"] is True and len(j_ah_o["items"]) == 2 and j_ah_o["items"][0]["queued"] is False, (j_ah_o, h_ah_o)
+            assert req(f"{base}/api/radar/aihot", headers={"Cookie": cookie, "If-None-Match": h_ah_o["ETag"]})[0] == 304
             c_ah_g, _, b_ah_g = req(f"{base}/api/radar/aihot", headers={"Cookie": sh_cookie})
             assert c_ah_g == 200 and len(json.loads(b_ah_g)["items"]) == 2
+
+            # 20. Phase 2 100x perf contracts: slim strip, ?since_ver delta, immutable ?v=, /api/items/batch, ETag 304s, RAG CSR snapshot
+            assert all(k not in box["items"][0] for k in ("flashcards", "quiz", "pptx", "pdf", "canvas")), box["items"][0].keys()
+            c_bn, h_bn, r_bn = req(f"{base}/api/box", headers={"Cookie": cookie, "Accept-Encoding": "gzip"})
+            box_now = json.loads(gzip.decompress(r_bn) if h_bn.get("Content-Encoding") == "gzip" else r_bn)
+            assert c_bn == 200 and box_now.get("version") and box_now.get("manifest_ver") and box_now["items"][0].get("detail_ver")
+            b_ver, b_mver = box_now["version"], box_now["manifest_ver"]
+            c_unc, _, r_unc = req(f"{base}/api/box?since_ver={b_ver}&since_manifest={b_mver}", headers={"Cookie": cookie})
+            assert c_unc == 200 and json.loads(r_unc).get("unchanged") is True, r_unc
+            # Mutate feedback -> same manifest_ver, new version -> returns lightweight delta instead of full box
+            req(f"{base}/api/feedback", "POST", headers={"Cookie": cookie}, body={"run_number": first_run, "rating": "spark", "note": "delta-check"})
+            c_del, _, r_del = req(f"{base}/api/box?since_ver={b_ver}&since_manifest={b_mver}", headers={"Cookie": cookie})
+            j_del = json.loads(r_del)
+            assert c_del == 200 and j_del.get("delta") is True and "items" not in j_del and j_del["feedback"][str(first_run)]["note"] == "delta-check", j_del
+            req(f"{base}/api/feedback", "POST", headers={"Cookie": cookie}, body={"run_number": first_run, "rating": "", "note": ""})
+            # Immutable item cache when ?v=<detail_ver> matches, plus batch prefetch API (auth + guest filtering)
+            dver0 = box["items"][0]["detail_ver"]
+            c_imm, h_imm, r_imm = req(f"{base}/api/item/{first_run}?v={dver0}", headers={"Cookie": cookie, "Accept-Encoding": "gzip"})
+            assert c_imm == 200 and "immutable" in h_imm.get("Cache-Control", ""), h_imm
+            j_imm = json.loads(gzip.decompress(r_imm) if h_imm.get("Content-Encoding") == "gzip" else r_imm)
+            assert j_imm.get("detail_ver") == dver0 and "canvas" in j_imm and "quiz" in j_imm and "flashcards" in j_imm
+            assert req(f"{base}/api/items/batch?runs={first_run}")[0] == 401
+            c_bat, h_bat, r_bat = req(f"{base}/api/items/batch?runs={first_run},{first_run},999", headers={"Cookie": cookie, "Accept-Encoding": "gzip"})
+            j_bat = json.loads(gzip.decompress(r_bat) if h_bat.get("Content-Encoding") == "gzip" else r_bat)
+            assert c_bat == 200 and j_bat["ok"] is True and str(first_run) in j_bat["items"] and "999" not in j_bat["items"], j_bat
+            assert req(f"{base}/api/items/batch?runs={first_run},{first_run},999", headers={"Cookie": cookie, "If-None-Match": h_bat["ETag"]})[0] == 304
+            # ETag 304 on /api/spark/inbox, /api/ask-vault/meta, /api/deep-jobs, /api/anthology/export, /sw.js gzip
+            for ep in ("/api/spark/inbox", "/api/ask-vault/meta", "/api/deep-jobs", "/api/anthology/export"):
+                c_e, h_e, _ = req(f"{base}{ep}", headers={"Cookie": cookie, "Accept-Encoding": "gzip"})
+                assert c_e == 200 and h_e.get("ETag"), (ep, c_e, h_e)
+                assert req(f"{base}{ep}", headers={"Cookie": cookie, "If-None-Match": h_e["ETag"]})[0] == 304, ep
+            c_sw, h_sw, _ = req(f"{base}/sw.js", headers={"Accept-Encoding": "gzip"})
+            assert c_sw == 200 and h_sw.get("Content-Encoding") == "gzip" and h_sw.get("Service-Worker-Allowed") == "/", h_sw
+            # RAG CSR snapshot round-trip (zero-dependency .npz save/load)
+            import rag_store as _rs
+            snap_dir = data_dir / "_snap_test"
+            _rs.save_csr_snapshot(snap_dir, thin_idx, ("snap_sig",))
+            loaded_snap = _rs.load_csr_snapshot(snap_dir / "vault_rag_csr.npz", snap_dir / "vault_rag_meta.json", expect_sig=("snap_sig",))
+            assert loaded_snap and len(loaded_snap["docs"]) == len(thin_idx["docs"])
+            snap_hits = _ri.retrieve(loaded_snap, "跑步力量训练降伤风险", top_k=3, media_type="all")
+            assert snap_hits and snap_hits[0]["id"] == "n_rich", snap_hits
 
             print("ALL_SERVER_TESTS_PASSED")
             return 0

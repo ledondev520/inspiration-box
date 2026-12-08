@@ -18,6 +18,8 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
+import publish_extras
+
 try:
     import box_content_hygiene as _hygiene  # type: ignore
 except Exception:
@@ -286,14 +288,15 @@ def build_wave4_sections(
             ca = dict(c_index[expected_out])
             p_out = ""
             for pcand in (
+                c_dir / f"{stem}-poster.webp",
                 c_dir / Path(str(ca.get("poster") or "")).name if ca.get("poster") else Path(""),
                 c_dir / f"{stem}-poster.jpg",
-                c_dir / f"{stem}-poster.webp",
                 anc_dir / Path(str(ae.get("mid_frame_path") or ae.get("poster_path") or "")).name if (ae.get("mid_frame_path") or ae.get("poster_path")) else Path(""),
             ):
                 if str(pcand) and pcand.is_file():
-                    p_out = f"{stem}-poster{pcand.suffix.lower()}"
-                    copy_fn(pcand, media_dir / p_out)
+                    p_out = publish_extras.stage_image_fast(
+                        pcand, media_dir, f"{stem}-poster", copy_fn, max_px_override=540, quality_override=75,
+                    )
                     wanted_media.add(p_out)
                     break
             anchor_staged.append({

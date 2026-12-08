@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime as dt
 import fcntl
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 TZ = dt.timezone(dt.timedelta(hours=8))
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -49,10 +51,33 @@ def _run(cmd: list[str], *, input_text: str | None = None, timeout: int = 120, c
     )
 
 
+def _lower_priority() -> None:
+    try:
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        import publish_precompute  # type: ignore
+        publish_precompute.lower_process_priority()
+    except Exception:
+        pass
+
+
 def fetch_fresh_radar_brief(slot_code: str) -> dict:
     radar_script = SCRIPT_DIR / "fresh_radar.py"
     if not radar_script.is_file():
         return {}
+    try:
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        import fresh_radar  # type: ignore
+        try:
+            fresh_radar.sync_radar()
+        except Exception:
+            pass
+        picked = fresh_radar.pick_for_slot(slot_code, limit=8)
+        if isinstance(picked, dict):
+            return picked
+    except Exception:
+        pass
     try:
         _run([sys.executable, str(radar_script), "sync"], timeout=60)
     except Exception:
@@ -143,7 +168,7 @@ def build_agent_prompt(plan: dict, radar: dict | None = None) -> str:
   2. 运行 `{sys.executable} {SCRIPT_DIR}/vertex_writer.py write --run {rn} --brief r{rn}-work/brief.md --source <一手资料或NotebookLM问答文件> --out r{rn}-work/body-neon.md --meta-out r{rn}-work/meta-neon.json` 调用 Vertex AI **`gemini-4-neon`** 主笔生成高质感中文正文与 `title`/`short_title`/`for_you_one`/`summary`/`cover_prompt_en`（若 Vertex AI 连续重试仍不可用，须在 `google_service` 如实写明回退原因）；
   3. 核对 `body-neon.md` 中所有数字、链接与一手真源一致（严禁编造），组装写入 `{BOX_FOLDER}/R{rn:02d}-<短主题>.md`（规范 YAML Frontmatter：`title`、`day: {plan['day']}`、`theme`、`summary`、`writer: vertex-gemini-4-neon`、`status: 已投递`、`pipeline: surprise-cloud-2h`、`notebook_id`、`docs_url`、`google_service`、`reusable_workflow`、`tags`），正文末尾附单行 `<!-- box-visual: {{...}} -->` JSON（含 `pillar`、`short_title`、`for_you_one`、`share_hook`、`for_you`、`card_stat`、`kpis`、`chart`、`google_service`、`reusable_workflow`）。
   - 若是槽位 D，同步在 `{BOX_FOLDER}/原型/R{rn:02d}-<短主题>.html` 写入 390px 白天版自包含交互工具。
-  - 若需要生成封面，调用 `{sys.executable} {SCRIPT_DIR}/flow_studio.py --run {rn} --skip-video --publish --prompt "<meta-neon.json 的 cover_prompt_en>"`（默认直连 Vertex AI `gemini-nano-banana-2.1` API，不占用飞幕 Flow 浏览器额度）。
+  - 若需要生成封面，调用 `{sys.executable} {SCRIPT_DIR}/flow_studio.py --run {rn} --skip-video --prompt "<meta-neon.json 的 cover_prompt_en>"`（默认直连 Vertex AI `gemini-nano-banana-2.1` API，不占用飞幕 Flow 浏览器额度；由下一步 `surprise_loop.py record` 统一发布上线）。
 第五步：登记并发布上线（自动触发冷热分层上传 30 TB Drive、月度合集本合并与旧临时本滚动清理）：
   `python3 {SCRIPT_DIR}/surprise_loop.py record --run {rn} --day "{plan['day']}" --slot "{slot['code']}" --topic "<主题>" --note "00-每日惊喜盒/R{rn:02d}-<短主题>.md" --artifact "NotebookLM: <NB_ID> | ..." --cost "<实测耗时与额度>" --service "{g['service']}" --workflow "<可复用工作流>"`
 
@@ -151,7 +176,7 @@ def build_agent_prompt(plan: dict, radar: dict | None = None) -> str:
 """
 
 
-def ensure_flow_cover(run_num: int) -> tuple[bool, str]:
+def ensure_flow_cover(run_num: int, *, publish: bool = True) -> tuple[bool, str]:
     """Ensure every published episode gets a Feimu Flow Nano Banana 2.1 magazine editorial cover."""
     tag = f"r{run_num:02d}"
     img_dir = BOX_FOLDER / "图卡"
@@ -162,7 +187,9 @@ def ensure_flow_cover(run_num: int) -> tuple[bool, str]:
     flow_script = SCRIPT_DIR / "flow_studio.py"
     if not flow_script.is_file():
         return False, "flow_studio.py missing"
-    cmd = [sys.executable, str(flow_script), "--run", str(run_num), "--skip-video", "--publish"]
+    cmd = [sys.executable, str(flow_script), "--run", str(run_num), "--skip-video"]
+    if publish:
+        cmd.append("--publish")
     meta_neon = KIT_DIR / f"r{run_num}-work" / "meta-neon.json"
     if meta_neon.is_file():
         try:
@@ -200,18 +227,33 @@ def sync_notes_to_drive() -> tuple[bool, str]:
     rclone_bin = shutil.which("rclone")
     if not rclone_bin or not BOX_FOLDER.is_dir():
         return False, "rclone or box folder unavailable"
+    full_sec = int(os.environ.get("SBOX_NOTES_FULL_SYNC_SEC", "86400"))
+    stamp = KIT_DIR / ".last_full_notes_sync"
+    need_full = True
+    if stamp.is_file() and full_sec > 0:
+        try:
+            need_full = (time.time() - stamp.stat().st_mtime) >= full_sec
+        except Exception:
+            need_full = True
+    cmd = [
+        rclone_bin, "copy", str(BOX_FOLDER), DRIVE_NOTES_REMOTE,
+        "--exclude", "*.mp4", "--exclude", "*.mp3", "--exclude", "*.pptx", "--exclude", "*.pdf",
+        "--fast-list", "--transfers", "4", "--checkers", "8",
+    ]
+    if not need_full:
+        cmd.extend(["--max-age", "72h", "--no-traverse"])
     try:
-        res = _run(
-            [
-                rclone_bin, "copy", str(BOX_FOLDER), DRIVE_NOTES_REMOTE,
-                "--exclude", "*.mp4", "--exclude", "*.mp3", "--exclude", "*.pptx", "--exclude", "*.pdf",
-                "--fast-list", "--transfers", "4", "--checkers", "8",
-            ],
-            timeout=300,
-        )
+        res = _run(cmd, timeout=300)
     except subprocess.TimeoutExpired:
         return False, "rclone copy timed out after 300s"
-    return res.returncode == 0, (res.stderr or res.stdout).strip()[:200]
+    if res.returncode == 0 and need_full:
+        try:
+            stamp.write_text(dt.datetime.now(TZ).isoformat(timespec="seconds") + "\n", encoding="utf-8")
+        except Exception:
+            pass
+    mode = "full" if need_full else "incr-72h"
+    detail = (res.stderr or res.stdout).strip()[:180]
+    return res.returncode == 0, (f"[{mode}] {detail}" if detail else f"[{mode}] ok")
 
 
 def _run_guarded(cmd: list[str], *, input_text: str | None = None, timeout: int = 2700, cwd: str | None = None) -> tuple[int, str, str]:
@@ -265,6 +307,7 @@ def invoke_agent(prompt: str) -> tuple[int, str, str]:
 
 
 def main() -> int:
+    _lower_priority()
     ap = argparse.ArgumentParser(description="24/7 Cloud Inspiration Box 2-hour cycle runner")
     ap.add_argument("--dry-run", action="store_true", help="Check auth, plan next slot, and print prompt without running agent")
     args = ap.parse_args()
@@ -341,25 +384,53 @@ def main() -> int:
             except Exception:
                 pass
 
-        # 3. Auto-generate Feimu Flow editorial cover if missing, then mirror notes to 30 TB Drive
-        ok_cover, cover_msg = (ensure_flow_cover(rn) if rc == 0 else (False, "skipped:agent_rc_nonzero"))
-        # 3.5 Harvest any deferred NotebookLM native podcasts that finished since prior runs & gently queue 1 missing
+        # 3. Auto-generate editorial cover (no separate publish yet), then overlap podcast harvest & Drive sync
+        ok_cover, cover_msg = (ensure_flow_cover(rn, publish=False) if rc == 0 else (False, "skipped:agent_rc_nonzero"))
+        cover_created = ok_cover and not cover_msg.startswith("exists:")
+
+        # 3.5 Harvest deferred NotebookLM native podcasts (--no-publish) concurrently with Drive notes sync
         harvest_info: dict[str, Any] | None = None
         harvest_script = SCRIPT_DIR / "harvest_nlm_podcasts.py"
-        if harvest_script.is_file():
+
+        def _do_harvest() -> dict[str, Any] | None:
+            if not harvest_script.is_file():
+                return None
             try:
-                hr = _run([sys.executable, str(harvest_script), "--lookback", "30", "--queue-missing", "1"], timeout=360)
+                hr = _run(
+                    [sys.executable, str(harvest_script), "--lookback", "30", "--queue-missing", "1", "--no-publish"],
+                    timeout=360,
+                )
                 if hr.returncode == 0 and hr.stdout.strip():
                     hd = json.loads(hr.stdout)
-                    harvest_info = {
+                    return {
                         "harvested": hd.get("harvested_count", 0),
                         "queued": hd.get("queued_count", 0),
-                        "republished": hd.get("republished", False),
+                        "republished": False,
                     }
             except Exception as exc:
-                harvest_info = {"error": str(exc)[:120]}
+                return {"error": str(exc)[:120]}
+            return None
 
-        ok_sync, sync_msg = sync_notes_to_drive()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_harv = pool.submit(_do_harvest)
+            f_sync = pool.submit(sync_notes_to_drive)
+            harvest_info = f_harv.result()
+            ok_sync, sync_msg = f_sync.result()
+
+        # 3.8 Single consolidated publish only if cover was newly generated or >=1 podcast harvested
+        post_republished = False
+        harvested_n = int((harvest_info or {}).get("harvested") or 0) if isinstance(harvest_info, dict) else 0
+        if cover_created or harvested_n > 0:
+            pub_script = SCRIPT_DIR / "publish_box.py"
+            if pub_script.is_file():
+                try:
+                    pr = _run([sys.executable, str(pub_script)], timeout=300)
+                    post_republished = (pr.returncode == 0)
+                except Exception:
+                    post_republished = False
+            if isinstance(harvest_info, dict) and "republished" in harvest_info:
+                harvest_info["republished"] = post_republished
+
         pruned_work = _prune_old_work_dirs(keep=5)
         _log_event({
             "event": "cycle_end",
@@ -370,6 +441,7 @@ def main() -> int:
             "flow_cover_ok": ok_cover,
             "flow_cover_msg": cover_msg,
             "podcast_harvest": harvest_info,
+            "post_republished": post_republished,
             "notes_drive_sync": ok_sync,
             "sync_msg": sync_msg,
             "pruned_work_dirs": pruned_work,

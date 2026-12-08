@@ -1,4 +1,4 @@
-/* Per-episode Offline Cache (sbox-offline-v1), Video Resume, Edge Swipe Paging, Detail Media/Extras & Detail Dock. */
+/* Per-episode Parallel Offline Cache, Async Video Resume, Zero-Reflow Edge Swipe Paging, Lazy Detail Hydrator & Detail Dock. */
 (function () {
   const OFFLINE_CACHE = "sbox-offline-v1";
   const OFFLINE_META_KEY = "sbox_offline_runs_v1";
@@ -13,23 +13,41 @@
   const readJson = (k, fb) => { try { return JSON.parse(localStorage.getItem(k) || "null") || fb; } catch (_) { return fb; } };
   const writeJson = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} };
   const toAbsUrl = (rel) => new URL(rel, location.href).toString();
+  const mediaRel = (f) => (window.SBoxHelpers && window.SBoxHelpers.mediaUrl) ? window.SBoxHelpers.mediaUrl(f) : `media/${encodeURIComponent(f)}`;
 
-  /* 1. Recent Reading & Video Resume */
-  function recordLastRun(runNum) { const n = Number(runNum) || 0; if (n > 0) { try { localStorage.setItem(LAST_RUN_KEY, String(n)); } catch (_) {} } }
+  let videoPosCache = null;
+  function getVideoPosMap() {
+    if (!videoPosCache) videoPosCache = readJson(VIDEO_POS_KEY, {});
+    return videoPosCache;
+  }
+
+  /* 1. Recent Reading & Async Debounced Video Resume */
+  function recordLastRun(runNum) {
+    const n = Number(runNum) || 0;
+    if (n <= 0) return;
+    const write = () => { try { localStorage.setItem(LAST_RUN_KEY, String(n)); } catch (_) {} };
+    if (window.SBoxCache) window.SBoxCache.scheduleWrite("last_run", write, 200);
+    else write();
+  }
   function getLastRun() { try { return Number(localStorage.getItem(LAST_RUN_KEY) || "0") || 0; } catch (_) { return 0; } }
   function saveVideoPos(runNum, sec) {
-    const map = readJson(VIDEO_POS_KEY, {}), k = `r${runNum}`;
-    if (!sec || sec <= 3) delete map[k]; else map[k] = Math.floor(sec);
-    writeJson(VIDEO_POS_KEY, map);
+    const map = getVideoPosMap();
+    const k = `r${runNum}`;
+    if (!sec || sec <= 3) delete map[k];
+    else map[k] = Math.floor(sec);
+    const persist = () => writeJson(VIDEO_POS_KEY, map);
+    if (window.SBoxCache) window.SBoxCache.scheduleWrite("video_pos", persist, 600);
+    else persist();
   }
   function bindDetailVideo(videoEl, runNum) {
     if (!videoEl || !runNum) return;
     const k = `r${runNum}`;
-    let restored = false, lastTs = 0;
+    let restored = false;
+    let lastTs = 0;
     videoEl.addEventListener("loadedmetadata", () => {
       if (restored) return;
       restored = true;
-      const saved = Number(readJson(VIDEO_POS_KEY, {})[k]) || 0;
+      const saved = Number(getVideoPosMap()[k]) || 0;
       if (saved > 5 && Number.isFinite(videoEl.duration) && saved < videoEl.duration - 10) {
         try { videoEl.currentTime = saved; } catch (_) {}
       }
@@ -42,17 +60,19 @@
     videoEl.addEventListener("ended", () => saveVideoPos(runNum, 0));
   }
 
-  /* 2. Per-Episode Offline Cache (CacheStorage sbox-offline-v1) */
+  /* 2. Per-Episode Parallel Offline Cache (reuses SW caches first) */
   function collectEpisodeUrls(it) {
     const urls = [];
     const add = (rel) => { if (!rel) return; const u = toAbsUrl(rel); if (!urls.includes(u)) urls.push(u); };
-    add(`api/item/${it.run_number}`);
-    if (it.canvas && it.canvas.file) add(`media/${encodeURIComponent(it.canvas.file)}`);
-    if (it.flashcards && it.flashcards.file) add(`media/${encodeURIComponent(it.flashcards.file)}`);
-    if (it.quiz && it.quiz.file) add(`media/${encodeURIComponent(it.quiz.file)}`);
-    if (it.cover) add(`media/${encodeURIComponent(it.cover)}`);
-    if (it.video && it.video.poster) add(`media/${encodeURIComponent(it.video.poster)}`);
-    if (it.audio && it.audio.file) add(`media/${encodeURIComponent(it.audio.file)}`);
+    add((window.SBoxPrefetch && window.SBoxPrefetch.detailUrl) ? window.SBoxPrefetch.detailUrl(it) : `api/item/${it.run_number}`);
+    if (it.detail_ver) add(`api/item/${it.run_number}`);
+    if (it.canvas && it.canvas.file) add(mediaRel(it.canvas.file));
+    if (it.flashcards && it.flashcards.file) add(mediaRel(it.flashcards.file));
+    if (it.quiz && it.quiz.file) add(mediaRel(it.quiz.file));
+    if (it.cover_thumb) add(mediaRel(it.cover_thumb));
+    if (it.cover) add(mediaRel(it.cover));
+    if (it.video && it.video.poster) add(mediaRel(it.video.poster));
+    if (it.audio && it.audio.file) add(mediaRel(it.audio.file));
     return urls;
   }
   const getOfflineMap = () => readJson(OFFLINE_META_KEY, {});
@@ -84,6 +104,20 @@
   }
   async function fetchForOffline(u) {
     const isAudio = /\.(?:mp3|m4a)(?:$|\?)/i.test(u);
+    try {
+      const req = new Request(u, { method: "GET" });
+      const existing = await caches.match(req);
+      if (existing && existing.ok && existing.status === 200) {
+        const blob = await existing.blob();
+        if (blob && blob.size > 0) {
+          const hdrs = new Headers({ "Content-Length": String(blob.size) });
+          const ct = existing.headers.get("Content-Type") || blob.type;
+          if (ct) hdrs.set("Content-Type", ct);
+          if (isAudio) hdrs.set("Accept-Ranges", "bytes");
+          return { response: new Response(blob, { status: 200, statusText: "OK", headers: hdrs }), size: blob.size };
+        }
+      }
+    } catch (_) {}
     for (let attempt = 0; attempt < 2; attempt++) {
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const timer = ctrl ? setTimeout(() => ctrl.abort(), isAudio ? 30000 : 15000) : null;
@@ -102,9 +136,10 @@
     }
     return null;
   }
-  async function toggleRunOffline(item, btn, showToast) {
+  async function toggleRunOffline(item, btn, showToast, prefetchFn) {
     if (!("caches" in window)) { if (showToast) showToast("当前浏览器不支持离线缓存"); return; }
-    const key = String(item.run_number), map = getOfflineMap();
+    const key = String(item.run_number);
+    const map = getOfflineMap();
     if (map[key]) {
       syncOfflineBtn(btn, true, true);
       try {
@@ -118,12 +153,26 @@
     }
     syncOfflineBtn(btn, false, true);
     try {
-      const cache = await caches.open(OFFLINE_CACHE), savedUrls = [];
-      let totalBytes = 0;
-      for (const u of collectEpisodeUrls(item)) {
-        const got = await fetchForOffline(u);
-        if (got) { totalBytes += got.size; await cache.put(new Request(u, { method: "GET" }), got.response); savedUrls.push(u); }
+      if (item.has_detail && !item._detailLoaded && prefetchFn) {
+        try { await prefetchFn(item.run_number); } catch (_) {}
       }
+      const cache = await caches.open(OFFLINE_CACHE);
+      const urls = collectEpisodeUrls(item);
+      const savedUrls = [];
+      let totalBytes = 0;
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < urls.length) {
+          const u = urls[cursor++];
+          const got = await fetchForOffline(u);
+          if (got) {
+            totalBytes += got.size;
+            await cache.put(new Request(u, { method: "GET" }), got.response);
+            savedUrls.push(u);
+          }
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
       if (!savedUrls.length) throw new Error("empty_cache");
       map[key] = { urls: savedUrls, bytes: totalBytes, saved_at: Date.now() };
       writeJson(OFFLINE_META_KEY, map);
@@ -135,27 +184,18 @@
       if (showToast) showToast("离线保存失败，请检查网络后重试");
     }
   }
-  function bindOfflineButton(btn, item, showToast) {
+  function bindOfflineButton(btn, item, showToast, prefetchFn) {
     if (!btn || !item) return;
     if (!("caches" in window)) { btn.classList.add("hidden"); return; }
     syncOfflineBtn(btn, isRunOffline(item.run_number), false);
     verifyRunOffline(item.run_number).then((ok) => {
       if (btn.isConnected && !btn.classList.contains("loading")) syncOfflineBtn(btn, ok, false);
     });
-    btn.addEventListener("click", () => toggleRunOffline(item, btn, showToast));
+    btn.addEventListener("click", () => toggleRunOffline(item, btn, showToast, prefetchFn));
   }
 
-  /* 3. Detail Page Safe Horizontal Swipe Episode Paging */
-  const SWIPE_BLOCK_SEL = "video,audio,input,textarea,select,button,a,iframe,.canvas-wrap,.canvas-stage,.canvas-outline,.canvas-modal,.slides-stage,.slides-track,.dt-wrap,.table-wrap,.proto-frame,.daily-grid,.ai-chip-row,.tab-strip";
-  function insideHorizontalScroller(el, stopEl) {
-    for (let cur = el; cur && cur !== stopEl && cur !== document.body; cur = cur.parentElement) {
-      if (cur.scrollWidth > cur.clientWidth + 4) {
-        const ox = getComputedStyle(cur).overflowX;
-        if (ox === "auto" || ox === "scroll") return true;
-      }
-    }
-    return false;
-  }
+  /* 3. Zero-Reflow Detail Horizontal Swipe Episode Paging */
+  const SWIPE_BLOCK_SEL = "video,audio,input,textarea,select,button,a,iframe,pre,.prose table,.canvas-wrap,.canvas-stage,.canvas-outline,.canvas-modal,.slides-stage,.slides-track,.dt-wrap,.table-wrap,.lab-tbl-wrap,.proto-frame,.daily-grid,.ai-chip-row,.tab-strip,.clip-drawer-body";
   function clearDetailSwipe(detailView) {
     if (detailView && detailView._sboxSwipeClean) { detailView._sboxSwipeClean(); detailView._sboxSwipeClean = null; }
   }
@@ -168,7 +208,7 @@
     const onStart = (ev) => {
       if (ev.touches.length !== 1) { tracking = false; return; }
       const target = ev.target;
-      if (!target || target.closest(SWIPE_BLOCK_SEL) || insideHorizontalScroller(target, detailView)) { tracking = false; return; }
+      if (!target || target.closest(SWIPE_BLOCK_SEL)) { tracking = false; return; }
       sx = ev.touches[0].clientX; sy = ev.touches[0].clientY; tracking = true;
     };
     const onMove = (ev) => { if (tracking && ev.touches.length > 1) tracking = false; };
@@ -241,45 +281,55 @@
         if (act === "note") { openNoteSheet(it); return; }
         if (act === "ask") { openAsk(it); return; }
         const cur = (it.feedback && it.feedback.rating) || "";
-        saveFeedback(it, cur === act ? "" : act).then(() => renderDetailDock(dockEl, it, ctx));
+        const next = cur === act ? "" : act;
+        saveFeedback(it, next);
+        renderDetailDock(dockEl, it, ctx);
       });
     });
   }
 
-  /* 5. Detail Media Mount & Async Extras Hydration */
+  /* 5. Detail Media Mount & True Lazy Collapsed Hydration */
   async function mountDetailContent(detailView, it, ctx) {
-    const { H, api, state, seq, needsDetail, prefetchDetail, workflowHtml, canShare, showToast, openDetail, renderMarkdown, cleanArticleMarkdown, buildFlashcardsCard, buildQuizCard } = ctx;
+    const {
+      H, api, state, seq, needsDetail, prefetchDetail, ensureExtraBundle,
+      canShare, showToast, openDetail, renderMarkdown, cleanArticleMarkdown,
+      buildFlashcardsCard, buildQuizCard,
+    } = ctx;
     const { icon, esc, fmtDur } = H;
     const mediaMount = detailView.querySelector("#media-mount");
+    const moreBox = detailView.querySelector("#more-media-box");
     const moreBody = detailView.querySelector("#more-media-body");
+    const fullBox = detailView.querySelector("#full-read-box");
+    const fullReadBody = detailView.querySelector("#full-read-body");
+    const appMount = detailView.querySelector("#appendix-mount");
+
+    // A. Immediate visible media (video with faststart metadata preload + audio + prototype)
     if (it.video) {
       const dur = fmtDur(it.video.duration_sec);
       const sec = document.createElement("section");
       sec.className = "media-card";
-      const posterSrc = it.video.poster ? `media/${encodeURIComponent(it.video.poster)}` : "";
+      const posterSrc = it.video.poster ? mediaRel(it.video.poster) : "";
       const posterAttr = posterSrc ? ` poster="${posterSrc}"` : "";
+      const vw = Number(it.video_w || it.video.width || 0);
+      const vh = Number(it.video_h || it.video.height || 0);
+      const isKnownPortrait = vh > 0 && vw > 0 && vh > vw;
       const rawDrive = String(it.video.drive_url || "").trim();
       const validDrive = rawDrive && !/example\.com\/box/i.test(rawDrive);
       const dlHtml = validDrive
         ? `<a class="ext-link" href="${esc(rawDrive)}" target="_blank" rel="noopener noreferrer">原画下载 ${icon("ext", 13)}</a>`
-        : (it.video.file ? `<a class="ext-link" href="media/${encodeURIComponent(it.video.file)}" download>下载视频 ${icon("ext", 13)}</a>` : "");
-      sec.innerHTML = `<div class="media-head"><div class="media-label" data-vid-lbl>${icon("play", 15)} 精讲短片${dur ? " · " + dur : ""}</div>${dlHtml}</div>${it.video.file ? `<video class="video-el" controls playsinline preload="none"${posterAttr} src="media/${encodeURIComponent(it.video.file)}"></video>` : ""}`;
+        : (it.video.file ? `<a class="ext-link" href="${mediaRel(it.video.file)}" download>下载视频 ${icon("ext", 13)}</a>` : "");
+      sec.innerHTML = `<div class="media-head"><div class="media-label" data-vid-lbl>${icon("play", 15)} ${isKnownPortrait ? "竖屏精讲短片" : "精讲短片"}${dur ? " · " + dur : ""}</div>${dlHtml}</div>${it.video.file ? `<video class="video-el${isKnownPortrait ? " portrait" : ""}" controls playsinline preload="metadata"${posterAttr} src="${mediaRel(it.video.file)}"></video>` : ""}`;
       mediaMount.appendChild(sec);
       const vidEl = sec.querySelector("video.video-el");
       const lblEl = sec.querySelector("[data-vid-lbl]");
-      const markPortrait = () => {
-        if (vidEl) vidEl.classList.add("portrait");
-        if (lblEl) lblEl.innerHTML = `${icon("play", 15)} 竖屏精讲短片${dur ? " · " + dur : ""}`;
-      };
-      if (vidEl) {
+      if (vidEl && !isKnownPortrait) {
+        const markPortrait = () => {
+          vidEl.classList.add("portrait");
+          if (lblEl) lblEl.innerHTML = `${icon("play", 15)} 竖屏精讲短片${dur ? " · " + dur : ""}`;
+        };
         vidEl.addEventListener("loadedmetadata", () => {
           if (vidEl.videoHeight > vidEl.videoWidth) markPortrait();
-        });
-        if (posterSrc) {
-          const probe = new Image();
-          probe.onload = () => { if (probe.naturalHeight > probe.naturalWidth) markPortrait(); };
-          probe.src = posterSrc;
-        }
+        }, { once: true });
       }
       bindDetailVideo(vidEl, it.run_number);
     }
@@ -295,69 +345,225 @@
       mediaMount.appendChild(sec);
     }
 
-    const canvasSlot = it.canvas ? document.createElement("section") : null;
-    if (canvasSlot) {
-      canvasSlot.className = "media-card";
-      canvasSlot.innerHTML = `<div class="media-head"><div class="media-label">${icon("map", 16)} 交互思维导图</div></div><div data-canvas-slot></div>`;
-      moreBody.appendChild(canvasSlot);
-    }
-    const slidesSlot = document.createElement("div"); moreBody.appendChild(slidesSlot);
-    const dtSlot = document.createElement("div"); moreBody.appendChild(dtSlot);
-    const fcSlot = it.flashcards ? document.createElement("div") : null; if (fcSlot) moreBody.appendChild(fcSlot);
-    const quizSlot = it.quiz ? document.createElement("div") : null; if (quizSlot) moreBody.appendChild(quizSlot);
-    const imagesSlot = document.createElement("div"); moreBody.appendChild(imagesSlot);
-    const flowSlot = document.createElement("div"); moreBody.appendChild(flowSlot);
-    if (workflowHtml) { const wfWrap = document.createElement("div"); wfWrap.innerHTML = workflowHtml; moreBody.appendChild(wfWrap); }
-    if (window.SBoxSlides && state.role !== "guest") {
-      const dj = (state.data && state.data.deep_jobs && state.data.deep_jobs[String(it.run_number)]) || null;
-      moreBody.appendChild(window.SBoxSlides.buildDeepPipelineCard(it, dj, async (rn, target, btnEl) => {
-        btnEl.disabled = true;
-        try {
-          const r = await api("api/deep-jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ run_number: rn, action: "retry", targets: [target], note: (it.feedback && it.feedback.note) || "" }) });
-          const j = await r.json();
-          if (r.ok && j.job) {
-            state.data.deep_jobs = state.data.deep_jobs || {};
-            state.data.deep_jobs[String(rn)] = j.job;
-            showToast(target === "jules" ? "已加入互动原型制作队列" : "已加入动态视觉制作队列");
-            openDetail(rn, false);
-          }
-        } catch (err) { if (err.message !== "auth_required") showToast("派发失败，请重试"); }
-        finally { btnEl.disabled = false; }
-      }));
+    // Delegated poster-facade playback for 9:16 vertical shorts inside detail view
+    shortsSlot.addEventListener("click", (ev) => {
+      const playBtn = ev.target.closest("[data-play-short]");
+      if (!playBtn) return;
+      if (window.SBoxGpuLab) window.SBoxGpuLab.stopAll();
+      if (window.SBoxPlayer) window.SBoxPlayer.pause();
+      detailView.querySelectorAll("video").forEach((v) => { if (!v.paused) { try { v.pause(); } catch (_) {} } });
+      const vid = document.createElement("video");
+      vid.className = "short-video"; vid.controls = true; vid.playsInline = true; vid.autoplay = true;
+      if (playBtn.dataset.poster) vid.poster = playBtn.dataset.poster;
+      vid.src = playBtn.dataset.playShort;
+      playBtn.replaceWith(vid);
+      vid.play().catch(() => {});
+    });
+
+    // B. Lazy hydration of #full-read-box (ONLY parses Markdown when opened; zero double parse!)
+    const hydrateFullArticle = async () => {
+      if (!fullBox || !fullReadBody || fullBox.dataset.rendered === "1") return;
+      fullBox.dataset.rendered = "loading";
+      fullReadBody.innerHTML = '<p class="fb-sub">正在加载完整正文...</p>';
+      try {
+        await Promise.all([
+          (it.has_detail && !it._detailLoaded) ? (it._detailPromise || prefetchDetail(it.run_number)) : Promise.resolve(),
+          window.SBoxStudy ? Promise.resolve() : ensureExtraBundle(),
+        ]);
+        if (seq !== state.detailSeq) return;
+        fullReadBody.innerHTML = `<div class="prose">${renderMarkdown(cleanArticleMarkdown(it.markdown || ""))}</div>`;
+        fullBox.dataset.rendered = "1";
+      } catch (_) {
+        if (seq !== state.detailSeq) return;
+        fullBox.dataset.rendered = "";
+        fullReadBody.innerHTML = '<p class="fb-sub">正文加载失败，请重试。</p>';
+      }
+    };
+    if (fullBox) {
+      const prewarmFull = () => {
+        if (it.has_detail && !it._detailLoaded) prefetchDetail(it.run_number);
+        if (!window.SBoxStudy) ensureExtraBundle();
+      };
+      const fSum = fullBox.querySelector("summary");
+      if (fSum) {
+        fSum.addEventListener("pointerenter", prewarmFull, { passive: true, once: true });
+        fSum.addEventListener("touchstart", prewarmFull, { passive: true, once: true });
+      }
+      fullBox.addEventListener("toggle", () => { if (fullBox.open) hydrateFullArticle(); });
     }
 
-    const appMount = detailView.querySelector("#appendix-mount");
-    const fullReadBody = detailView.querySelector("#full-read-body");
-    const renderDetailExtras = () => {
+    // C. Lazy hydration of #more-media-box (ONLY fetches canvas/quiz/flashcards & mounts slides when opened!)
+    const hydrateMoreMedia = async () => {
+      if (!moreBox || !moreBody || moreBox.dataset.rendered === "1" || moreBox.dataset.rendered === "loading") return;
+      moreBox.dataset.rendered = "loading";
+      moreBody.innerHTML = '<p class="fb-sub" style="padding:6px 4px;">正在加载导图、幻灯片与互动卡...</p>';
+      try {
+        await Promise.all([
+          (it.has_detail && !it._detailLoaded) ? (it._detailPromise || prefetchDetail(it.run_number)) : Promise.resolve(),
+          ensureExtraBundle(),
+        ]);
+        if (seq !== state.detailSeq) return;
+        moreBody.innerHTML = "";
+        const tasks = [];
+        if (it.canvas && it.canvas.file) {
+          const canvasSlot = document.createElement("section");
+          canvasSlot.className = "media-card";
+          canvasSlot.innerHTML = `<div class="media-head"><div class="media-label">${icon("map", 16)} 交互思维导图</div></div><div data-canvas-slot><p class="fb-sub">加载导图中...</p></div>`;
+          moreBody.appendChild(canvasSlot);
+          tasks.push(api(mediaRel(it.canvas.file)).then((r) => r.json()).then((j) => {
+            if (seq === state.detailSeq && window.SBoxCanvas) window.SBoxCanvas.mount(canvasSlot.querySelector("[data-canvas-slot]"), j);
+          }).catch(() => {
+            if (seq === state.detailSeq) canvasSlot.querySelector("[data-canvas-slot]").innerHTML = '<p class="fb-sub">导图加载失败。</p>';
+          }));
+        }
+        if (window.SBoxSlides && it.slides && Array.isArray(it.slides.pages) && it.slides.pages.length) {
+          const sl = window.SBoxSlides.buildSlidesCard(it.slides);
+          if (sl) moreBody.appendChild(sl);
+        }
+        const dtc = H.buildDataTableCard(it.data_table);
+        if (dtc) moreBody.appendChild(dtc);
+        if (it.flashcards && it.flashcards.file) {
+          const fcSlot = document.createElement("div");
+          moreBody.appendChild(fcSlot);
+          tasks.push(api(mediaRel(it.flashcards.file)).then((r) => r.json()).then((j) => {
+            if (seq === state.detailSeq) fcSlot.replaceWith(buildFlashcardsCard(j, it.run_number, it.topic));
+          }).catch(() => {}));
+        }
+        if (it.quiz && it.quiz.file) {
+          const quizSlot = document.createElement("div");
+          moreBody.appendChild(quizSlot);
+          tasks.push(api(mediaRel(it.quiz.file)).then((r) => r.json()).then((j) => {
+            if (seq === state.detailSeq) quizSlot.replaceWith(buildQuizCard(j));
+          }).catch(() => {}));
+        }
+        const ic = H.buildImagesCard(it);
+        if (ic) moreBody.appendChild(ic);
+        if (window.SBoxSlides && it.flow_media) {
+          const fl = window.SBoxSlides.buildFlowMediaCard(it.flow_media);
+          if (fl) moreBody.appendChild(fl);
+        }
+        const wfHtml = H.buildWorkflowHtml(it);
+        if (wfHtml) { const wfWrap = document.createElement("div"); wfWrap.innerHTML = wfHtml; moreBody.appendChild(wfWrap); }
+        if (window.SBoxSlides && state.role !== "guest") {
+          const dj = (state.data && state.data.deep_jobs && state.data.deep_jobs[String(it.run_number)]) || null;
+          moreBody.appendChild(window.SBoxSlides.buildDeepPipelineCard(it, dj, async (rn, target, btnEl) => {
+            btnEl.disabled = true;
+            try {
+              const r = await api("api/deep-jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ run_number: rn, action: "retry", targets: [target], note: (it.feedback && it.feedback.note) || "" }) });
+              const j = await r.json();
+              if (r.ok && j.job) {
+                state.data.deep_jobs = state.data.deep_jobs || {};
+                state.data.deep_jobs[String(rn)] = j.job;
+                showToast(target === "jules" ? "已加入互动原型制作队列" : "已加入动态视觉制作队列");
+                openDetail(rn, false);
+              }
+            } catch (err) { if (err.message !== "auth_required") showToast("派发失败，请重试"); }
+            finally { btnEl.disabled = false; }
+          }));
+        }
+        if (!moreBody.childElementCount) moreBody.innerHTML = '<p class="fb-sub" style="padding:6px 4px;">本期暂无更多导图或小测验。</p>';
+        moreBox.dataset.rendered = "1";
+        await Promise.all(tasks);
+      } catch (_) {
+        if (seq !== state.detailSeq) return;
+        moreBox.dataset.rendered = "";
+        moreBody.innerHTML = '<p class="fb-sub">扩展内容加载失败，请重试。</p>';
+      }
+    };
+    if (moreBox) {
+      const prewarmMore = () => {
+        if (it.has_detail && !it._detailLoaded) prefetchDetail(it.run_number);
+        ensureExtraBundle();
+      };
+      const mSum = moreBox.querySelector("summary");
+      if (mSum) {
+        mSum.addEventListener("pointerenter", prewarmMore, { passive: true, once: true });
+        mSum.addEventListener("touchstart", prewarmMore, { passive: true, once: true });
+      }
+      moreBox.addEventListener("toggle", () => { if (moreBox.open) hydrateMoreMedia(); });
+    }
+
+    // D. Hydrate above-the-fold detail extras (clips, shorts, appendix stubs, full visual chart)
+    const renderAboveFoldExtras = () => {
       if (seq !== state.detailSeq) return;
-      clipsSlot.innerHTML = "";
-      if (window.SBoxGpuLab && Array.isArray(it.audio_clips) && it.audio_clips.length) clipsSlot.appendChild(window.SBoxGpuLab.buildClipsCard(it.audio_clips));
-      shortsSlot.innerHTML = "";
-      const sc = H.buildShortsCard(it.shorts); if (sc) shortsSlot.appendChild(sc);
-      flowSlot.innerHTML = "";
-      if (window.SBoxSlides && it.flow_media) { const fc = window.SBoxSlides.buildFlowMediaCard(it.flow_media); if (fc) flowSlot.appendChild(fc); }
-      slidesSlot.innerHTML = "";
-      if (window.SBoxSlides && it.slides && Array.isArray(it.slides.pages) && it.slides.pages.length) { const sl = window.SBoxSlides.buildSlidesCard(it.slides); if (sl) slidesSlot.appendChild(sl); }
-      imagesSlot.innerHTML = "";
-      const ic = H.buildImagesCard(it); if (ic) imagesSlot.appendChild(ic);
-      fullReadBody.innerHTML = `<div class="prose">${renderMarkdown(cleanArticleMarkdown(it.markdown || ""))}</div>`;
-      dtSlot.innerHTML = "";
-      const dtc = H.buildDataTableCard(it.data_table); if (dtc) dtSlot.appendChild(dtc);
-      H.mountAppendix(appMount, it, api, renderMarkdown);
+      if (Array.isArray(it.audio_clips) && it.audio_clips.length) {
+        const mountClips = () => {
+          if (seq !== state.detailSeq || !window.SBoxGpuLab) return;
+          clipsSlot.innerHTML = "";
+          clipsSlot.appendChild(window.SBoxGpuLab.buildClipsCard(it.audio_clips));
+        };
+        if (window.SBoxGpuLab) mountClips();
+        else ensureExtraBundle().then(mountClips);
+      }
+      if (Array.isArray(it.shorts) && it.shorts.length) {
+        shortsSlot.innerHTML = "";
+        const sc = H.buildShortsCard(it.shorts);
+        if (sc) shortsSlot.appendChild(sc);
+      }
+      const visPanel = detailView.querySelector("#detail-visual-slot");
+      if (visPanel && !visPanel.dataset.rendered && window.SBoxCharts) {
+        const vh = window.SBoxCharts.renderFull(it.visual || {});
+        if (vh) { visPanel.innerHTML = `<section class="visual-panel">${vh}</section>`; visPanel.dataset.rendered = "1"; }
+      }
+      H.mountAppendix(appMount, it, api, renderMarkdown, ensureExtraBundle);
     };
 
-    const tasks = [];
-    if (canvasSlot) tasks.push(api(`media/${encodeURIComponent(it.canvas.file)}`).then((r) => r.json()).then((j) => { if (seq === state.detailSeq) window.SBoxCanvas.mount(canvasSlot.querySelector("[data-canvas-slot]"), j); }).catch(() => { if (seq === state.detailSeq) canvasSlot.querySelector("[data-canvas-slot]").innerHTML = '<p class="fb-sub">导图加载失败。</p>'; }));
-    if (fcSlot) tasks.push(api(`media/${encodeURIComponent(it.flashcards.file)}`).then((r) => r.json()).then((j) => { if (seq === state.detailSeq) fcSlot.replaceWith(buildFlashcardsCard(j, it.run_number, it.topic)); }).catch(() => {}));
-    if (quizSlot) tasks.push(api(`media/${encodeURIComponent(it.quiz.file)}`).then((r) => r.json()).then((j) => { if (seq === state.detailSeq) quizSlot.replaceWith(buildQuizCard(j)); }).catch(() => {}));
-    if (needsDetail) tasks.push((it._detailPromise || prefetchDetail(it.run_number)).then(renderDetailExtras).catch(() => { if (seq === state.detailSeq) fullReadBody.innerHTML = '<p class="fb-sub">正文加载失败，请返回重试。</p>'; }));
-    else renderDetailExtras();
-    await Promise.all(tasks);
+    if (needsDetail) {
+      try {
+        await (it._detailPromise || prefetchDetail(it.run_number));
+        renderAboveFoldExtras();
+      } catch (_) {}
+    } else {
+      renderAboveFoldExtras();
+    }
+  }
+
+  async function mountDetailPage(detailView, detailDock, it, ctx) {
+    const { H, api, state, seq, prevRun, nextRun, prevIt, nextIt, PF, dockCtx, sendGuestSignal, openEpisodeShare, onBack, showToast, openDetail, prefetchDetail, ensureExtraBundle } = ctx;
+    renderDetailDock(detailDock, it, dockCtx());
+    recordLastRun(it.run_number);
+    bindOfflineButton(detailView.querySelector("#detail-offline-btn"), it, showToast, prefetchDetail);
+    bindDetailSwipe(detailView, { prevRun, nextRun, onJump: (rn) => openDetail(rn, true) });
+    if (state.role === "guest") {
+      sendGuestSignal(it.run_number, "view").then((res) => {
+        if (res && res.ok && seq === state.detailSeq) renderGuestDetailDock(detailDock, it, res, dockCtx(res));
+      });
+    }
+    const shareBtn = detailView.querySelector("#detail-share-btn");
+    if (shareBtn) shareBtn.addEventListener("click", () => openEpisodeShare(it, ""));
+    const mountChallenge = () => {
+      if (seq !== state.detailSeq || !window.SBoxSpark) return;
+      const cm = detailView.querySelector("#challenge-mount");
+      if (cm && !cm.childElementCount) window.SBoxSpark.mountDetailChallenge(cm, it);
+    };
+    if (window.SBoxSpark) mountChallenge();
+    else ensureExtraBundle().then(mountChallenge);
+    const moreDetails = detailView.querySelector("#more-media-box");
+    if (moreDetails) {
+      moreDetails.addEventListener("toggle", () => {
+        const h = moreDetails.querySelector("[data-more-hint]");
+        if (h) h.textContent = moreDetails.open ? "收起" : "展开";
+        if (!moreDetails.open && H.keepCollapsedDetailsInView) H.keepCollapsedDetailsInView(moreDetails);
+      });
+    }
+    const fullDetails = detailView.querySelector("#full-read-box");
+    if (fullDetails) {
+      fullDetails.addEventListener("toggle", () => {
+        const h = fullDetails.querySelector(".full-read-hint");
+        if (h) h.textContent = fullDetails.open ? "收起" : "展开阅读";
+        if (!fullDetails.open && H.keepCollapsedDetailsInView) H.keepCollapsedDetailsInView(fullDetails);
+      });
+    }
+    const backBtn = detailView.querySelector("#back-btn");
+    if (backBtn) backBtn.addEventListener("click", onBack);
+    detailView.querySelectorAll("[data-jump]").forEach((btn) => btn.addEventListener("click", () => openDetail(Number(btn.dataset.jump))));
+    if (PF) PF.prefetchAdjacent(prevIt, nextIt, api);
+    await mountDetailContent(detailView, it, ctx);
   }
 
   window.SBoxOfflineDetail = {
     OFFLINE_CACHE, recordLastRun, getLastRun, bindDetailVideo,
     isRunOffline, verifyRunOffline, clearOfflineMeta, bindOfflineButton,
-    bindDetailSwipe, clearDetailSwipe, renderDetailDock, renderGuestDetailDock, mountDetailContent,
+    bindDetailSwipe, clearDetailSwipe, renderDetailDock, renderGuestDetailDock, mountDetailContent, mountDetailPage,
   };
 })();

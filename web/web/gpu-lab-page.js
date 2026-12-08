@@ -9,7 +9,27 @@
   const lbCap = document.getElementById("lab-lb-cap");
 
   const esc = (v) => String(v || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  const mediaUrl = (f) => `media/${encodeURIComponent(String(f || "").replace(/^media\//, ""))}`;
+  const mediaUrl = (f) => {
+    const clean = String(f || "").trim().replace(/^\/+/, "").replace(/^media\//, "");
+    return clean ? "media/" + clean.split("/").filter(Boolean).map(encodeURIComponent).join("/") : "";
+  };
+  function idbSub(mode, key, val) {
+    if (typeof indexedDB === "undefined") return Promise.resolve(null);
+    return new Promise((resolve) => {
+      try {
+        const open = indexedDB.open("sbox-idb-v1", 1);
+        open.onupgradeneeded = () => { if (!open.result.objectStoreNames.contains("kv")) open.result.createObjectStore("kv"); };
+        open.onerror = () => resolve(null);
+        open.onsuccess = () => {
+          const tx = open.result.transaction("kv", mode === "set" ? "readwrite" : "readonly");
+          const store = tx.objectStore("kv");
+          const req = mode === "set" ? store.put(val, key) : store.get(key);
+          req.onsuccess = () => resolve(mode === "set" ? true : (req.result || null));
+          req.onerror = () => resolve(null);
+        };
+      } catch (_) { resolve(null); }
+    });
+  }
 
   function openLightbox(src, cap) {
     lbImg.src = src;
@@ -95,7 +115,7 @@
     if (charts.length) {
       const figs = charts.map((c) => {
         const src = mediaUrl(c.file);
-        return `<figure class="lab-fig" data-lb="${esc(src)}" data-cap="${esc(c.title || c.caption || "")}"><img src="${esc(src)}" alt="${esc(c.title || "")}" loading="lazy" onerror="this.closest('.lab-fig').style.display='none'"><figcaption class="lab-fig-cap">${esc(c.title || c.caption || c.file)}</figcaption></figure>`;
+        return `<figure class="lab-fig" data-lb="${esc(src)}" data-cap="${esc(c.title || c.caption || "")}"><img src="${esc(src)}" alt="${esc(c.title || "")}" loading="lazy" decoding="async" onerror="this.closest('.lab-fig').style.display='none'"><figcaption class="lab-fig-cap">${esc(c.title || c.caption || c.file)}</figcaption></figure>`;
       }).join("");
       parts.push(`<details class="lab-fold">
         <summary><span>压测与检索对比图</span><span class="lab-pill soft lab-mono">${charts.length} 张</span></summary>
@@ -146,15 +166,15 @@
     abSingle.forEach((ab) => {
       if (!ab || !ab.file) return;
       const src = mediaUrl(ab.file);
-      abBlocks.push(`<figure class="lab-fig" data-lb="${esc(src)}" data-cap="${esc(ab.caption || ab.title || "")}"><img src="${esc(src)}" alt="${esc(ab.title || "对比")}" loading="lazy"><figcaption class="lab-fig-cap">${esc(ab.title || "同种子对比")}</figcaption></figure>`);
+      abBlocks.push(`<figure class="lab-fig" data-lb="${esc(src)}" data-cap="${esc(ab.caption || ab.title || "")}"><img src="${esc(src)}" alt="${esc(ab.title || "对比")}" loading="lazy" decoding="async"><figcaption class="lab-fig-cap">${esc(ab.title || "同种子对比")}</figcaption></figure>`);
     });
     pairs.forEach((p, idx) => {
       if (p.before_file && p.after_file) {
         const bf = mediaUrl(p.before_file), af = mediaUrl(p.after_file);
-        abBlocks.push(`<div class="ab-pair"><div class="lab-sub"><strong>#${idx + 1}</strong> ${esc(p.prompt || "")}</div><div class="ab-grid"><div class="ab-col" data-lb="${esc(bf)}" data-cap="训练前"><span class="ab-badge">训练前</span><img src="${esc(bf)}" alt="训练前" loading="lazy"></div><div class="ab-col" data-lb="${esc(af)}" data-cap="训练后"><span class="ab-badge after">训练后</span><img src="${esc(af)}" alt="训练后" loading="lazy"></div></div></div>`);
+        abBlocks.push(`<div class="ab-pair"><div class="lab-sub"><strong>#${idx + 1}</strong> ${esc(p.prompt || "")}</div><div class="ab-grid"><div class="ab-col" data-lb="${esc(bf)}" data-cap="训练前"><span class="ab-badge">训练前</span><img src="${esc(bf)}" alt="训练前" loading="lazy" decoding="async"></div><div class="ab-col" data-lb="${esc(af)}" data-cap="训练后"><span class="ab-badge after">训练后</span><img src="${esc(af)}" alt="训练后" loading="lazy" decoding="async"></div></div></div>`);
       } else if (p.grid_file || p.file) {
         const gf = mediaUrl(p.grid_file || p.file);
-        abBlocks.push(`<figure class="lab-fig" data-lb="${esc(gf)}" data-cap="${esc(p.prompt || p.title || "")}"><img src="${esc(gf)}" alt="对比" loading="lazy"><figcaption class="lab-fig-cap">${esc(p.prompt || p.title || "同种子对比")}</figcaption></figure>`);
+        abBlocks.push(`<figure class="lab-fig" data-lb="${esc(gf)}" data-cap="${esc(p.prompt || p.title || "")}"><img src="${esc(gf)}" alt="对比" loading="lazy" decoding="async"><figcaption class="lab-fig-cap">${esc(p.prompt || p.title || "同种子对比")}</figcaption></figure>`);
       }
     });
     if (abBlocks.length) {
@@ -164,7 +184,7 @@
     if (gal.length) {
       const figs = gal.map((g) => {
         const src = mediaUrl(g.file);
-        return `<figure class="lab-fig" data-lb="${esc(src)}" data-cap="${esc(g.title || "")}"><img src="${esc(src)}" alt="${esc(g.title || "")}" loading="lazy"><figcaption class="lab-fig-cap">${esc(g.title || g.file)}</figcaption></figure>`;
+        return `<figure class="lab-fig" data-lb="${esc(src)}" data-cap="${esc(g.title || "")}"><img src="${esc(src)}" alt="${esc(g.title || "")}" loading="lazy" decoding="async"><figcaption class="lab-fig-cap">${esc(g.title || g.file)}</figcaption></figure>`;
       }).join("");
       parts.push(`<details class="lab-fold"><summary><span>白天杂志风样张库</span><span class="lab-pill soft lab-mono">${gal.length} 张</span></summary><div class="lab-fold-body"><div class="lab-img-grid cols2">${figs}</div></div></details>`);
     }
@@ -207,9 +227,19 @@
       .sort((a, b) => a.run_number - b.run_number);
   }
 
+  let boxFallbackTried = false;
   function renderClipsTab() {
     const eps = collectEpisodes();
     if (!eps.length) {
+      if (!boxFallbackTried && !S.box) {
+        boxFallbackTried = true;
+        stage.innerHTML = '<div class="lab-card"><div class="lab-empty">正在加载高光金句...</div></div>';
+        fetch("api/box", { credentials: "same-origin" }).then((r) => r.ok ? r.json() : null).then((b) => {
+          if (b) { S.box = b; if (S.tab === "clips") renderClipsTab(); }
+          else if (S.tab === "clips") stage.innerHTML = '<div class="lab-card"><div class="lab-empty">高光金句切片同步中。</div></div>';
+        }).catch(() => {});
+        return;
+      }
       stage.innerHTML = '<div class="lab-card"><div class="lab-empty">高光金句切片同步中。</div></div>';
       return;
     }
@@ -288,22 +318,42 @@
     }
   }, true);
   document.querySelectorAll(".lab-tab").forEach((b) => b.addEventListener("click", () => { S.tab = b.dataset.tab; renderTab(); }));
-  document.getElementById("lab-refresh").addEventListener("click", loadAll);
 
-  async function loadAll() {
+  function labSig(d) {
+    if (!d) return "";
+    const c = d.compute || d.ledger || {};
+    const st = d.starmap || {};
+    return `${d.updated_at || ""}|${c.current_cu || ""}|${c.used_cu || ""}|${st.total_notes || st.note_count || 0}`;
+  }
+
+  async function loadAll(forceRefresh) {
+    let cachedSig = "";
+    if (!forceRefresh && !S.lab) {
+      const cached = await idbSub("get", "sub:gpu-lab");
+      if (cached) {
+        S.lab = cached;
+        cachedSig = labSig(cached);
+        renderCuPanel();
+        renderTab();
+      }
+    }
     try {
-      const [rLab, rBox] = await Promise.all([
-        fetch("api/gpu-lab", { credentials: "same-origin" }),
-        fetch("api/box", { credentials: "same-origin" }).catch(() => null),
-      ]);
+      const bootP = !forceRefresh ? (window.__labBoot || null) : null;
+      window.__labBoot = null;
+      const rLab = (bootP ? await bootP : null) || await fetch("api/gpu-lab", { credentials: "same-origin" });
       if (rLab.status === 401) { location.reload(); return; }
-      S.lab = await rLab.json();
-      if (rBox && rBox.ok) S.box = await rBox.json();
-      renderCuPanel();
-      renderTab();
+      const fresh = await rLab.json();
+      idbSub("set", "sub:gpu-lab", fresh);
+      const nextSig = labSig(fresh);
+      S.lab = fresh;
+      if (forceRefresh || nextSig !== cachedSig) {
+        renderCuPanel();
+        renderTab();
+      }
     } catch (_) {
-      stage.innerHTML = '<div class="lab-card"><div class="lab-empty">加载失败，请点右上角刷新重试。</div></div>';
+      if (!S.lab) stage.innerHTML = '<div class="lab-card"><div class="lab-empty">加载失败，请点右上角刷新重试。</div></div>';
     }
   }
-  loadAll();
+  document.getElementById("lab-refresh").addEventListener("click", () => loadAll(true));
+  loadAll(false);
 })();

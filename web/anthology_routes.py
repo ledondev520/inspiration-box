@@ -1,30 +1,41 @@
-"""Cookie-gated routes for the #36 Finale Anthology (/anthology.html, /api/anthology) with guest sanitization."""
+"""Cookie-gated routes for the #36 Finale Anthology (/anthology.html, /api/anthology) with pre-compressed cache."""
 
 from __future__ import annotations
 
-import gzip
 import hashlib
-import json
+import threading
+import time
 from http import HTTPStatus
 from pathlib import Path
 
+import fast_cache
 import lab_routes
 
 ANTHOLOGY_ASSETS = ("anthology.css", "gpu-lab.css", "gpu-lab.js", "anthology-page.js")
-_ANTH_HTML_CACHE: tuple[tuple[tuple[str, int], ...], bytes, str] | None = None
-_ANTH_JSON_CACHE: dict[tuple, tuple[bytes, bytes, str]] = {}
+_LOCK = threading.Lock()
+_ANTH_HTML_CACHE: tuple[float, tuple[tuple[str, int], ...], bytes, bytes, bytes, str] | None = None
+_ANTH_JSON_CACHE = fast_cache.EncodedRespCache(max_entries=12)
+_ANTH_EXPORT_CACHE = fast_cache.EncodedRespCache(max_entries=4)
+_ANTH_SF = fast_cache.SingleFlight()
 _SLOT_NAMES = {
     "A": "反直觉跨界研究", "B": "老笔记撞击实验", "C": "硬核播客与长文",
     "D": "开源算力实战", "E": "交互小工具与原型", "F": "生活系统与视觉卡",
 }
 
 
-def _render_anthology_html(web_dir: Path) -> tuple[bytes, str] | None:
+def _render_anthology_html_full(web_dir: Path) -> tuple[bytes, bytes, bytes, str] | None:
     global _ANTH_HTML_CACHE
+    now = time.monotonic()
+    ttl = fast_cache.web_stat_ttl()
+    with _LOCK:
+        hit = _ANTH_HTML_CACHE
+        if hit and ttl > 0 and (now - hit[0]) < ttl and hit[1][0][0] == str(web_dir):
+            return hit[2], hit[3], hit[4], hit[5]
+
     priv_html = web_dir.parent / "private" / "anthology.html"
     if not priv_html.is_file():
         return None
-    sig: list[tuple[str, int]] = [("anthology.html", priv_html.stat().st_mtime_ns)]
+    sig: list[tuple[str, int]] = [(str(web_dir), priv_html.stat().st_mtime_ns)]
     versions: dict[str, str] = {}
     for asset in ANTHOLOGY_ASSETS:
         ap = web_dir / asset
@@ -33,15 +44,25 @@ def _render_anthology_html(web_dir: Path) -> tuple[bytes, str] | None:
             sig.append((asset, st.st_mtime_ns))
             versions[asset] = f"{st.st_mtime_ns & 0xFFFFFF:x}{st.st_size & 0xFFFF:x}"
     sig_t = tuple(sig)
-    if _ANTH_HTML_CACHE and _ANTH_HTML_CACHE[0] == sig_t:
-        return _ANTH_HTML_CACHE[1], _ANTH_HTML_CACHE[2]
+    with _LOCK:
+        hit = _ANTH_HTML_CACHE
+        if hit and hit[1] == sig_t:
+            _ANTH_HTML_CACHE = (now, sig_t, hit[2], hit[3], hit[4], hit[5])
+            return hit[2], hit[3], hit[4], hit[5]
     text = priv_html.read_text(encoding="utf-8")
     for asset, ver in versions.items():
         text = text.replace(f'"{asset}"', f'"{asset}?v={ver}"')
     raw = text.encode("utf-8")
+    raw, gz, br = fast_cache.compress_variants(raw, min_size=256)
     etag = f'W/"anth-{hashlib.sha256(raw).hexdigest()[:14]}"'
-    _ANTH_HTML_CACHE = (sig_t, raw, etag)
-    return raw, etag
+    with _LOCK:
+        _ANTH_HTML_CACHE = (now, sig_t, raw, gz, br, etag)
+    return raw, gz, br, etag
+
+
+def _render_anthology_html(web_dir: Path) -> tuple[bytes, str] | None:
+    built = _render_anthology_html_full(web_dir)
+    return (built[0], built[3]) if built else None
 
 
 def _empty_anthology(role: str = "owner") -> dict:
@@ -98,7 +119,6 @@ def _sanitize_guest_anthology(raw_data: dict, dismissed: set[int]) -> dict:
     pub_clips = [c for c in (orig_mc.get("clips") or []) if isinstance(c, dict) and int(c.get("run_number") or 0) not in dismissed]
     pub_shorts = [s for s in (orig_mc.get("shorts") or []) if isinstance(s, dict) and int(s.get("run_number") or 0) not in dismissed]
 
-    # Recompute pillars strictly from visible public toc
     orig_pillars = raw_data.get("pillars") if isinstance(raw_data.get("pillars"), list) else []
     slot_names = {str(p.get("slot") or ""): str(p.get("name") or "") for p in orig_pillars if isinstance(p, dict) and p.get("slot")}
     counts: dict[str, int] = {}
@@ -151,28 +171,34 @@ def _sanitize_guest_anthology(raw_data: dict, dismissed: set[int]) -> dict:
     }
 
 
-def _load_anthology_cached(fpath: Path, role: str, dismissed: set[int]) -> tuple[bytes, bytes, str]:
+def _load_anthology_cached_full(fpath: Path, role: str, dismissed: set[int]) -> tuple[bytes, bytes, bytes, str]:
     st = fpath.stat()
     d_key = tuple(sorted(dismissed)) if role == "guest" else ()
     ck = (str(fpath), st.st_mtime_ns, st.st_size, role, d_key)
     hit = _ANTH_JSON_CACHE.get(ck)
     if hit is not None:
         return hit
-    raw_data = json.loads(fpath.read_text(encoding="utf-8"))
-    if not isinstance(raw_data, dict):
-        raw_data = _empty_anthology(role=role)
-    if role == "guest":
-        payload = _sanitize_guest_anthology(raw_data, dismissed)
-    else:
-        payload = dict(raw_data)
-        payload["role"] = "owner"
-    raw_b = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    gz_b = gzip.compress(raw_b, compresslevel=6) if len(raw_b) > 1024 else raw_b
-    etag = f'W/"anthj-{role}-{hashlib.sha1(repr(ck).encode("utf-8")).hexdigest()[:14]}"'
-    if len(_ANTH_JSON_CACHE) > 8:
-        _ANTH_JSON_CACHE.clear()
-    _ANTH_JSON_CACHE[ck] = (raw_b, gz_b, etag)
-    return raw_b, gz_b, etag
+
+    def _build() -> tuple[bytes, bytes, bytes, str]:
+        raw_data = fast_cache.fast_loads(fpath.read_bytes())
+        if not isinstance(raw_data, dict):
+            raw_data = _empty_anthology(role=role)
+        if role == "guest":
+            payload = _sanitize_guest_anthology(raw_data, dismissed)
+        else:
+            payload = dict(raw_data)
+            payload["role"] = "owner"
+        raw_b = fast_cache.fast_dumps_bytes(payload)
+        raw_b, gz_b, br_b = fast_cache.compress_variants(raw_b, min_size=512)
+        etag = f'W/"anthj-{role}-{hashlib.sha1(repr(ck).encode("utf-8")).hexdigest()[:14]}"'
+        return _ANTH_JSON_CACHE.put(ck, (raw_b, gz_b, br_b, etag))
+
+    return _ANTH_SF.do(ck, _build)
+
+
+def _load_anthology_cached(fpath: Path, role: str, dismissed: set[int]) -> tuple[bytes, bytes, str]:
+    raw_b, gz_b, _, etag = _load_anthology_cached_full(fpath, role, dismissed)
+    return raw_b, (gz_b or raw_b), etag
 
 
 def handle_get(handler, path: str, head_only: bool, data_dir: Path, published_dir: Path, web_dir: Path, read_feedback=None) -> bool:
@@ -181,30 +207,15 @@ def handle_get(handler, path: str, head_only: bool, data_dir: Path, published_di
         if role is None:
             lab_routes._send_auth_gate(handler, "合集与金句短片", head_only)
             return True
-        built = _render_anthology_html(web_dir)
+        built = _render_anthology_html_full(web_dir)
         if not built:
             handler.send_json(404, {"error": "anthology_not_ready"})
             return True
-        raw_html, etag = built
-        if handler._etag_matches(etag):
-            handler.send_response(HTTPStatus.NOT_MODIFIED)
-            handler.send_header("ETag", etag)
-            handler.send_header("Cache-Control", "private, no-cache")
-            handler.end_headers()
-            return True
-        want_gz = handler.client_wants_gzip(brotli_handled=True) if hasattr(handler, "client_wants_gzip") else ("gzip" in handler.headers.get("Accept-Encoding", "").lower())
-        body = gzip.compress(raw_html, compresslevel=6) if want_gz else raw_html
-        handler.send_response(HTTPStatus.OK)
-        handler.send_header("Content-Type", "text/html; charset=utf-8")
-        if want_gz:
-            handler.send_header("Content-Encoding", "gzip")
-            handler.send_header("Vary", "Accept-Encoding")
-        handler.send_header("ETag", etag)
-        handler.send_header("Cache-Control", "private, no-cache")
-        handler.send_header("Content-Length", str(len(body)))
-        handler.end_headers()
-        if not head_only:
-            handler.wfile.write(body)
+        raw_html, gz_html, br_html, etag = built
+        fast_cache.send_encoded_bytes(
+            handler, HTTPStatus.OK, "text/html; charset=utf-8", raw_html, gz_html, br_html,
+            etag=etag, cache_control="private, no-cache", head_only=head_only,
+        )
         return True
 
     if path == "/api/anthology":
@@ -216,16 +227,11 @@ def handle_get(handler, path: str, head_only: bool, data_dir: Path, published_di
         if fpath and fpath.stat().st_size > 2:
             try:
                 dismissed = _dismissed_runs(read_feedback) if role == "guest" else set()
-                raw_b, gz_b, etag = _load_anthology_cached(fpath, role, dismissed)
-                if handler._etag_matches(etag):
-                    handler.send_response(HTTPStatus.NOT_MODIFIED)
-                    handler.send_header("ETag", etag)
-                    handler.send_header("Cache-Control", "private, no-cache")
-                    handler.end_headers()
-                    return True
-                want_gz = handler.client_wants_gzip(brotli_handled=True) if hasattr(handler, "client_wants_gzip") else ("gzip" in handler.headers.get("Accept-Encoding", "").lower())
-                body = gz_b if (want_gz and gz_b[:2] == b"\x1f\x8b") else raw_b
-                handler._send_raw_json(200, body, want_gz and body[:2] == b"\x1f\x8b", cache_control="private, no-cache", etag=etag)
+                raw_b, gz_b, br_b, etag = _load_anthology_cached_full(fpath, role, dismissed)
+                fast_cache.send_encoded_bytes(
+                    handler, HTTPStatus.OK, "application/json; charset=utf-8", raw_b, gz_b, br_b,
+                    etag=etag, cache_control="private, no-cache", head_only=head_only,
+                )
                 return True
             except Exception:
                 pass
@@ -244,15 +250,25 @@ def handle_get(handler, path: str, head_only: bool, data_dir: Path, published_di
         if not fpath:
             handler.send_json(404, {"error": "export_not_ready"})
             return True
-        raw = fpath.read_bytes()
-        handler.send_response(HTTPStatus.OK)
-        handler.send_header("Content-Type", "text/html; charset=utf-8")
-        handler.send_header("Content-Disposition", 'attachment; filename="inspiration-box-anthology.html"')
-        handler.send_header("Cache-Control", "private, no-cache")
-        handler.send_header("Content-Length", str(len(raw)))
-        handler.end_headers()
-        if not head_only:
-            handler.wfile.write(raw)
+        disp = {"Content-Disposition": 'attachment; filename="inspiration-box-anthology.html"'}
+        if lab_routes.try_serve_pub_accel(
+            handler, fpath, published_dir,
+            cache_control="private, no-cache", head_only=head_only, extra_headers=disp,
+        ):
+            return True
+        st = fpath.stat()
+        ck = (str(fpath), st.st_mtime_ns, st.st_size)
+        hit = _ANTH_EXPORT_CACHE.get(ck)
+        if hit is None:
+            raw = fpath.read_bytes()
+            raw, gz, br = fast_cache.compress_variants(raw, min_size=512)
+            etag = f'W/"anthe-{st.st_mtime_ns:x}-{st.st_size:x}"'
+            hit = _ANTH_EXPORT_CACHE.put(ck, (raw, gz, br, etag))
+        raw, gz, br, etag = hit
+        fast_cache.send_encoded_bytes(
+            handler, HTTPStatus.OK, "text/html; charset=utf-8", raw, gz, br,
+            etag=etag, cache_control="private, no-cache", extra_headers=disp, head_only=head_only,
+        )
         return True
 
     return False

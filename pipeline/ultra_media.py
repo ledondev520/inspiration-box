@@ -3,7 +3,8 @@
 ultra-media: Lean CLI uniting Google AI Ultra's Gemini API + Colab GPU pipelines.
 Uses stdlib only + local `colab` / `ffmpeg` / `gcloud` CLIs.
 """
-import argparse, base64, json, mimetypes, os, subprocess, sys, tempfile, urllib.error, urllib.request
+import argparse, base64, concurrent.futures, json, mimetypes, os, subprocess, sys, tempfile, urllib.error, urllib.request
+from pathlib import Path
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 ULTRA1_ADC = os.path.expanduser("~/.config/gcloud-ultra1/application_default_credentials.json")
@@ -133,6 +134,17 @@ def cmd_tts(args):
         print(f"Wrapped PCM -> standard WAV: {args.out}")
 
 
+def _faststart_mp4(path):
+    try:
+        p_dir = str(Path(__file__).resolve().parent)
+        if p_dir not in sys.path:
+            sys.path.insert(0, p_dir)
+        import publish_precompute  # type: ignore
+        publish_precompute.ensure_mp4_faststart(Path(path))
+    except Exception:
+        pass
+
+
 def cmd_video(args):
     """Generate video with native audio via shared Feimu Flow pool (default) or Omni 1.2 Interactions API (--engine api)."""
     if args.engine == "flow":
@@ -142,6 +154,7 @@ def cmd_video(args):
             feimu_flow.generate_video(
                 args.prompt, args.out, refs=args.ref, duration=args.duration, aspect=args.aspect
             )
+            _faststart_mp4(args.out)
         except Exception as exc:
             sys.exit(f"Flow video error (pass --engine api to use paid Vertex/Gemini API): {exc}")
         return
@@ -249,6 +262,7 @@ def cmd_video(args):
                 os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
                 with open(args.out, "wb") as f:
                     f.write(raw)
+                _faststart_mp4(args.out)
                 print(f"OK: saved video/mp4 ({len(raw):,} bytes) -> {args.out}")
                 return
     for part in resp.get("outputs", []):
@@ -257,6 +271,7 @@ def cmd_video(args):
             os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
             with open(args.out, "wb") as f:
                 f.write(raw)
+            _faststart_mp4(args.out)
             print(f"OK: saved video/mp4 ({len(raw):,} bytes) -> {args.out}")
             return
     sys.exit(f"Error: no video output in Interactions response: {json.dumps(resp, ensure_ascii=False)[:800]}")
@@ -486,7 +501,7 @@ def cmd_render(args):
 
 
 def cmd_status(args):
-    """Print concise health & quota summary across all Ultra #1 pools (never prints secrets)."""
+    """Print concise health & quota summary across all Ultra #1 pools in parallel (never prints secrets)."""
     def run_out(cmd, env=None, timeout=20):
         try:
             r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
@@ -495,92 +510,107 @@ def cmd_status(args):
             return 1, "", str(exc)
 
     print("=== Google AI Ultra #1 Status ===")
-    # 1. Gemini API key presence
     try:
         k = get_api_key()
         print(f"[Gemini API]  key configured (len={len(k)})")
     except SystemExit as exc:
         print(f"[Gemini API]  MISSING ({exc})")
 
-    # 2. Cloud Run hyperframes-render + ultra-watcher
     state_path = os.path.expanduser("~/.hyperframes/cloudrun-state.json")
     proj, region = "YOUR_GCP_PROJECT_ID", "us-central1"
     if os.path.exists(state_path):
         st = json.load(open(state_path))
         proj = st.get("projectId", proj)
         region = st.get("region", region)
-    rc, out, err = run_out([
-        "gcloud", "run", "services", "describe", "hyperframes-render",
-        f"--region={region}", f"--project={proj}",
-        "--format=json(spec.template.metadata.annotations,spec.template.spec.containers[0].resources)"
-    ])
-    if rc == 0 and out:
-        svc = json.loads(out)
-        ann = svc.get("spec", {}).get("template", {}).get("metadata", {}).get("annotations", {})
-        lim = svc.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [{}])[0].get("resources", {}).get("limits", {})
-        print(f"[Cloud Run]   hyperframes-render ({proj}/{region}): cpu={lim.get('cpu')} mem={lim.get('memory')} min={ann.get('autoscaling.knative.dev/minScale')} max={ann.get('autoscaling.knative.dev/maxScale')}")
-    else:
-        print(f"[Cloud Run]   ERROR: {err[:160]}")
 
-    rc, out, _ = run_out(["gcloud", "run", "jobs", "describe", "ultra-watcher", f"--region={region}", f"--project={proj}", "--format=value(name)"])
-    rc2, out2, _ = run_out(["gcloud", "run", "jobs", "describe", "ultra-deliver", f"--region={region}", f"--project={proj}", "--format=value(name)"])
-    print(f"[Cloud Jobs]  watcher={'ready' if rc == 0 and out else 'missing'} | deliver={'ready' if rc2 == 0 and out2 else 'missing'}")
+    def _probe_cloud_run():
+        rc, out, err = run_out([
+            "gcloud", "run", "services", "describe", "hyperframes-render",
+            f"--region={region}", f"--project={proj}",
+            "--format=json(spec.template.metadata.annotations,spec.template.spec.containers[0].resources)"
+        ])
+        if rc == 0 and out:
+            svc = json.loads(out)
+            ann = svc.get("spec", {}).get("template", {}).get("metadata", {}).get("annotations", {})
+            lim = svc.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [{}])[0].get("resources", {}).get("limits", {})
+            return f"[Cloud Run]   hyperframes-render ({proj}/{region}): cpu={lim.get('cpu')} mem={lim.get('memory')} min={ann.get('autoscaling.knative.dev/minScale')} max={ann.get('autoscaling.knative.dev/maxScale')}"
+        return f"[Cloud Run]   ERROR: {err[:160]}"
 
-    # 3. Colab compute units & active runtimes (Ultra #1 + optional Ultra #2)
-    for acct_key, label in (("ultra1", "[Colab GPU #1]"), ("ultra2", "[Colab GPU #2]")):
-        adc_file = os.path.expanduser(f"~/.config/gcloud-{acct_key}/application_default_credentials.json")
-        if acct_key == "ultra2" and not os.path.exists(adc_file):
-            continue
+    def _probe_job(name):
+        rc, out, _ = run_out(["gcloud", "run", "jobs", "describe", name, f"--region={region}", f"--project={proj}", "--format=value(name)"])
+        return "ready" if rc == 0 and out else "missing"
+
+    def _probe_colab(acct_key, label):
         env, cfg = colab_env(acct_key)
         try:
             rc, out, err = run_out(["colab", "--auth=adc", "--config", cfg, "usage"], env=env)
             if rc == 0:
                 lines = [l.strip() for l in out.splitlines() if l.strip()]
-                print(f"{label} " + " | ".join(lines[:4]))
-            else:
-                print(f"{label} ERROR: {err[:160]}")
+                return f"{label} " + " | ".join(lines[:4])
+            return f"{label} ERROR: {err[:160]}"
         finally:
             for p in (cfg, cfg + ".lock"):
                 if os.path.exists(p):
                     os.unlink(p)
 
-    # 3b. Colab kill-switch fuse status
-    fuse_bin = os.path.expanduser("~/.local/bin/colab-fuse")
-    if os.path.exists(fuse_bin):
+    def _probe_fuse(fuse_bin):
         rc_f, out_f, err_f = run_out([fuse_bin, "status", "--brief"], timeout=15)
-        print(f"[Colab Fuse]  {out_f if rc_f == 0 and out_f else 'ERROR: ' + err_f[:140]}")
+        return f"[Colab Fuse]  {out_f if rc_f == 0 and out_f else 'ERROR: ' + err_f[:140]}"
 
-    # 4. rclone 30 TiB Drive
-    rc, out, err = run_out(["rclone", "about", "ultra1:"])
-    if rc == 0:
-        summary = " | ".join(l.strip() for l in out.splitlines() if l.strip())
-        print(f"[Drive 30TB]  {summary}")
-    else:
-        print(f"[Drive 30TB]  ERROR: {err[:160]}")
+    def _probe_drive():
+        rc, out, err = run_out(["rclone", "about", "ultra1:"])
+        if rc == 0:
+            summary = " | ".join(l.strip() for l in out.splitlines() if l.strip())
+            return f"[Drive 30TB]  {summary}"
+        return f"[Drive 30TB]  ERROR: {err[:160]}"
 
-    # 5. gws Workspace CLI
-    gws_env = os.environ.copy()
-    gws_cred = os.path.expanduser("~/.config/gws/credentials_ultra1.json")
-    if os.path.exists(gws_cred):
-        gws_env.setdefault("GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE", gws_cred)
-    rc, out, err = run_out(["gws", "drive", "files", "list", "--params", '{"pageSize":1,"fields":"files(id)"}'], env=gws_env)
-    print(f"[Workspace]   {'OK (gws Drive API reachable)' if rc == 0 else 'ERROR: ' + err[:120]}")
+    def _probe_workspace():
+        gws_env = os.environ.copy()
+        gws_cred = os.path.expanduser("~/.config/gws/credentials_ultra1.json")
+        if os.path.exists(gws_cred):
+            gws_env.setdefault("GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE", gws_cred)
+        rc, _, err = run_out(["gws", "drive", "files", "list", "--params", '{"pageSize":1,"fields":"files(id)"}'], env=gws_env)
+        return f"[Workspace]   {'OK (gws Drive API reachable)' if rc == 0 else 'ERROR: ' + err[:120]}"
 
-    # 6. Shared Feimu Flow member-credits pool
-    sys.path.insert(0, os.path.expanduser("~/.ultra-kit"))
-    try:
-        import feimu_flow
-        if feimu_flow.is_configured():
-            fst = feimu_flow.get_status()
-            accts = ", ".join(
-                f"{a.get('name') or a.get('label') or a.get('profile')}={'on' if a.get('online') else 'off'}({a.get('credits')})"
-                for a in fst["accounts"]
-            )
-            print(f"[Flow Pool]   online={fst['online']} credits={fst['credits']} ({accts})")
-        else:
-            print("[Flow Pool]   not configured (~/.config/h3-studio/admin-key missing)")
-    except Exception as exc:
-        print(f"[Flow Pool]   ERROR: {str(exc)[:140]}")
+    def _probe_flow():
+        sys.path.insert(0, os.path.expanduser("~/.ultra-kit"))
+        try:
+            import feimu_flow
+            if feimu_flow.is_configured():
+                fst = feimu_flow.get_status()
+                accts = ", ".join(
+                    f"{a.get('name') or a.get('label') or a.get('profile')}={'on' if a.get('online') else 'off'}({a.get('credits')})"
+                    for a in fst["accounts"]
+                )
+                return f"[Flow Pool]   online={fst['online']} credits={fst['credits']} ({accts})"
+            return "[Flow Pool]   not configured (~/.config/h3-studio/admin-key missing)"
+        except Exception as exc:
+            return f"[Flow Pool]   ERROR: {str(exc)[:140]}"
+
+    colab_accts = [("ultra1", "[Colab GPU #1]")]
+    if os.path.exists(os.path.expanduser("~/.config/gcloud-ultra2/application_default_credentials.json")):
+        colab_accts.append(("ultra2", "[Colab GPU #2]"))
+    fuse_bin = os.path.expanduser("~/.local/bin/colab-fuse")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool:
+        f_cr = pool.submit(_probe_cloud_run)
+        f_w = pool.submit(_probe_job, "ultra-watcher")
+        f_d = pool.submit(_probe_job, "ultra-deliver")
+        f_colabs = [pool.submit(_probe_colab, k, lbl) for k, lbl in colab_accts]
+        f_fuse = pool.submit(_probe_fuse, fuse_bin) if os.path.exists(fuse_bin) else None
+        f_drv = pool.submit(_probe_drive)
+        f_gws = pool.submit(_probe_workspace)
+        f_flow = pool.submit(_probe_flow)
+
+        print(f_cr.result())
+        print(f"[Cloud Jobs]  watcher={f_w.result()} | deliver={f_d.result()}")
+        for fc in f_colabs:
+            print(fc.result())
+        if f_fuse is not None:
+            print(f_fuse.result())
+        print(f_drv.result())
+        print(f_gws.result())
+        print(f_flow.result())
 
 
 def main():

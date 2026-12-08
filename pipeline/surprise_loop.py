@@ -431,7 +431,9 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp = STATE_PATH.with_name(f".{STATE_PATH.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, STATE_PATH)
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -606,7 +608,18 @@ def sync_feedback_locally(remote_items: dict, state: dict) -> dict:
 
 
 def fetch_online_feedback(state: dict | None = None) -> dict:
-    """Pull Creator's latest web ratings/notes so upcoming runs adapt and incrementally mirror locally."""
+    """Pull Creator's latest web ratings/notes (preferring local file on VPS to avoid HTTPS roundtrip)."""
+    if os.environ.get("SBOX_LOCAL_PUBLISH", "").strip().lower() in ("1", "true", "yes"):
+        local_fb = Path(os.environ.get("BOX_FEEDBACK_PATH", "/var/lib/surprise-box/feedback.json"))
+        if local_fb.is_file():
+            try:
+                data = json.loads(local_fb.read_text(encoding="utf-8"))
+                items = data.get("items") if isinstance(data, dict) and isinstance(data.get("items"), dict) else {}
+                summary = {k: sum(1 for v in items.values() if isinstance(v, dict) and v.get("rating") == k) for k in ("spark", "deep", "dismiss", "ok")}
+                mirror = sync_feedback_locally(items, state or load_state())
+                return {"source": "local", "summary": summary, "mirror": mirror}
+            except Exception:
+                pass
     if not SYNC_ENV_PATH.exists():
         return {"source": "unconfigured", "summary": {}}
     token = ""
@@ -922,18 +935,18 @@ def cmd_record(args: argparse.Namespace) -> int:
                         stdout=alog, stderr=subprocess.STDOUT, start_new_session=True,
                     )
                     print(f"Triggered #{max_runs} finale anthology build & smooth weekly auto-downshift.")
-        hk_script = SCRIPT_DIR / "notebook_housekeeper.py"
-        if hk_script.is_file() and args.note:
-            note_fp = Path(args.note) if Path(args.note).is_absolute() else (VAULT_ROOT / args.note)
-            if note_fp.is_file():
-                subprocess.run([sys.executable, str(hk_script), "sync-month", "--run", str(args.run), "--note", str(note_fp)], capture_output=True, text=True, timeout=120)
-            subprocess.run([sys.executable, str(hk_script), "prune", "--keep-recent", "40", "--max-total", "120", "--apply"], capture_output=True, text=True, timeout=120)
         if not getattr(args, "no_publish", False) and PUBLISH_SCRIPT.exists():
             res = subprocess.run([sys.executable, str(PUBLISH_SCRIPT)], capture_output=True, text=True)
             if res.returncode == 0:
                 print(res.stdout.strip())
             else:
                 sys.stderr.write(f"[warn] auto-publish failed: {res.stderr.strip()}\n")
+    hk_script = SCRIPT_DIR / "notebook_housekeeper.py"
+    if hk_script.is_file() and args.note:
+        note_fp = Path(args.note) if Path(args.note).is_absolute() else (VAULT_ROOT / args.note)
+        if note_fp.is_file():
+            subprocess.run([sys.executable, str(hk_script), "sync-month", "--run", str(args.run), "--note", str(note_fp)], capture_output=True, text=True, timeout=120)
+        subprocess.run([sys.executable, str(hk_script), "prune", "--keep-recent", "40", "--max-total", "120", "--apply"], capture_output=True, text=True, timeout=120)
     return 0
 
 
@@ -948,7 +961,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
 def cmd_sync_feedback(_args: argparse.Namespace) -> int:
     res = fetch_online_feedback(load_state())
     print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0 if res.get("source") == "online" else 1
+    return 0 if res.get("source") in ("online", "local") else 1
 
 
 def main() -> int:

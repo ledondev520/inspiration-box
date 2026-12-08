@@ -151,7 +151,7 @@ body.ask-page {
 .cite-badge { color: var(--ask-accent); font-size: 12.5px; margin-right: 3px; }
 
 .cite-list { display: flex; flex-direction: column; gap: 9px; }
-.cite-card { border: 1px solid var(--ask-line); border-radius: 12px; background: var(--ask-bg); overflow: hidden; transition: border-color .2s ease, box-shadow .2s ease; }
+.cite-card { border: 1px solid var(--ask-line); border-radius: 12px; background: var(--ask-bg); overflow: hidden; transition: border-color .2s ease, box-shadow .2s ease; content-visibility: auto; contain-intrinsic-size: auto 96px; }
 .cite-card.flash { border-color: var(--ask-accent); box-shadow: 0 0 0 2px var(--ask-accent-bg); }
 .cite-card summary {
   list-style: none; min-height: 48px; padding: 11px 12px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px;

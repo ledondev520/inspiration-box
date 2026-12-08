@@ -211,14 +211,20 @@
         const ctype = (r.headers.get("Content-Type") || "").toLowerCase();
         if (r.ok && ctype.includes("text/event-stream") && r.body) {
           let acc = "";
+          let rafPending = 0;
+          const flushLive = () => {
+            rafPending = 0;
+            if (liveAns) { liveAns.innerHTML = fmtAnswer(acc); logEl.scrollTop = logEl.scrollHeight; }
+          };
           await consumeSse(r, {
             meta: (m) => { turn.cites = Array.isArray(m.citations) ? m.citations : []; },
             delta: (d) => {
               acc += d.text || "";
               turn.a = acc;
-              if (liveAns) { liveAns.innerHTML = fmtAnswer(acc); logEl.scrollTop = logEl.scrollHeight; }
+              if (!rafPending) rafPending = requestAnimationFrame(flushLive);
             },
             done: (d) => {
+              if (rafPending) { cancelAnimationFrame(rafPending); rafPending = 0; }
               turn.a = d.answer || acc || "暂无相关依据。";
               lastQA = turn;
               renderLog();

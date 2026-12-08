@@ -53,7 +53,7 @@
     const btn = row.querySelector(".clip-play-btn");
     if (btn) { btn.innerHTML = PLAY_SVG; btn.setAttribute("aria-label", "播放高光金句"); }
     const bar = row.querySelector(".clip-prog-bar");
-    if (bar) bar.style.width = "0%";
+    if (bar) bar.style.transform = "scaleX(0)";
   }
 
   function stopAll() {
@@ -77,9 +77,9 @@
     sharedAudio.preload = "none";
     sharedAudio.addEventListener("timeupdate", () => {
       if (!activeRow || !sharedAudio.duration) return;
-      const pct = Math.min(100, (sharedAudio.currentTime / sharedAudio.duration) * 100);
+      const ratio = Math.max(0, Math.min(1, sharedAudio.currentTime / sharedAudio.duration));
       const bar = activeRow.querySelector(".clip-prog-bar");
-      if (bar) bar.style.width = `${pct.toFixed(1)}%`;
+      if (bar) bar.style.transform = `scaleX(${ratio.toFixed(4)})`;
     });
     sharedAudio.addEventListener("ended", () => { resetRow(activeRow); activeRow = null; });
     sharedAudio.addEventListener("error", () => { resetRow(activeRow); activeRow = null; });

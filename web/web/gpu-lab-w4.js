@@ -2,7 +2,10 @@
 (function () {
   const esc = (v) => String(v || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const cleanMd = (v) => String(v || "").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").trim();
-  const mediaUrl = (f) => `media/${encodeURIComponent(String(f || "").replace(/^media\//, ""))}`;
+  const mediaUrl = (f) => {
+    const clean = String(f || "").trim().replace(/^\/+/, "").replace(/^media\//, "");
+    return clean ? "media/" + clean.split("/").filter(Boolean).map(encodeURIComponent).join("/") : "";
+  };
 
   function renderQloraV2Html(lab) {
     const q2 = (lab && lab.qlora_v2) || {};
@@ -24,7 +27,7 @@
       </tbody>
     </table></div>` : "";
     const chartHtml = (q2.chart && q2.chart.file)
-      ? `<figure class="lab-fig" data-lb="${esc(mediaUrl(q2.chart.file))}" data-cap="${esc(q2.chart.caption || q2.chart.title || "QLoRA v2 盲测对比")}"><img src="${esc(mediaUrl(q2.chart.file))}" alt="${esc(q2.chart.title || "QLoRA v2")}" onerror="this.closest('.lab-fig').style.display='none'"><figcaption class="lab-fig-cap">${esc(q2.chart.title || "QLoRA v2 盲测图卡")}</figcaption></figure>`
+      ? `<figure class="lab-fig" data-lb="${esc(mediaUrl(q2.chart.file))}" data-cap="${esc(q2.chart.caption || q2.chart.title || "QLoRA v2 盲测对比")}"><img src="${esc(mediaUrl(q2.chart.file))}" alt="${esc(q2.chart.title || "QLoRA v2")}" loading="lazy" decoding="async" onerror="this.closest('.lab-fig').style.display='none'"><figcaption class="lab-fig-cap">${esc(q2.chart.title || "QLoRA v2 盲测图卡")}</figcaption></figure>`
       : "";
     const abRows = (Array.isArray(q2.comparisons) ? q2.comparisons : []).slice(0, 6).map((c, idx) => `
       <details class="qa-item" ${idx === 0 ? "open" : ""}>
@@ -62,7 +65,7 @@
       m.v1_vlm_score != null && `<span class="lab-pill soft lab-mono">旧版 ${Number(m.v1_vlm_score).toFixed(2)}</span>`,
     ].filter(Boolean).join("");
     const ab = (l2.ab_compare && l2.ab_compare.file)
-      ? `<figure class="lab-fig" data-lb="${esc(mediaUrl(l2.ab_compare.file))}" data-cap="${esc(l2.ab_compare.caption || l2.ab_compare.title || "")}"><img src="${esc(mediaUrl(l2.ab_compare.file))}" alt="LoRA v2 对比" onerror="this.closest('.lab-fig').style.display='none'"><figcaption class="lab-fig-cap">${esc(l2.ab_compare.title || "LoRA v2 同种子对比")}</figcaption></figure>`
+      ? `<figure class="lab-fig" data-lb="${esc(mediaUrl(l2.ab_compare.file))}" data-cap="${esc(l2.ab_compare.caption || l2.ab_compare.title || "")}"><img src="${esc(mediaUrl(l2.ab_compare.file))}" alt="LoRA v2 对比" loading="lazy" decoding="async" onerror="this.closest('.lab-fig').style.display='none'"><figcaption class="lab-fig-cap">${esc(l2.ab_compare.title || "LoRA v2 同种子对比")}</figcaption></figure>`
       : "";
     return `<div class="lab-card">
       <div class="lab-card-head"><span class="lab-card-h">白天杂志风画质升级 v2</span><span class="lab-pill lab-mono">最新</span></div>
@@ -87,7 +90,7 @@
         const pUrl = v.poster ? mediaUrl(v.poster) : "";
         const vUrl = mediaUrl(v.file);
         const box = pUrl
-          ? `<button type="button" class="short-stage" data-play-short="${esc(vUrl)}" data-poster="${esc(pUrl)}" aria-label="播放 ${esc(v.title)}"><img class="short-poster" src="${esc(pUrl)}" alt="${esc(v.title)}" loading="lazy"><span class="short-play-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><polygon points="8 5 19 12 8 19 8 5"/></svg></span></button>`
+          ? `<button type="button" class="short-stage" data-play-short="${esc(vUrl)}" data-poster="${esc(pUrl)}" aria-label="播放 ${esc(v.title)}"><img class="short-poster" src="${esc(pUrl)}" alt="${esc(v.title)}" loading="lazy" decoding="async"><span class="short-play-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><polygon points="8 5 19 12 8 19 8 5"/></svg></span></button>`
           : `<video class="short-video" controls playsinline preload="none" src="${esc(vUrl)}"></video>`;
         return `<div class="short-card">${box}<div class="short-meta"><div class="short-head"><span class="lab-pill lab-mono">主播 #${idx + 1}</span>${v.duration_sec ? `<span class="lab-pill soft lab-mono">${Math.round(v.duration_sec)}s</span>` : ""}</div><div class="short-title">${esc(v.title || "声线主播视频")}</div>${v.script ? `<div class="short-quote">${esc(v.script)}</div>` : ""}</div></div>`;
       }).join("");

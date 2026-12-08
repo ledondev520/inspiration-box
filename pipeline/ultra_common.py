@@ -7,7 +7,7 @@ Mac stays a thin dispatcher:
   - Render & Delivery: Cloud Run 5x (:0928-cjk baked Noto Sans SC) -> in-datacenter ultra-deliver Job -> Google Drive + Sheets
     (zero Mac video download / re-upload unless --download explicitly requested)
 """
-import base64, concurrent.futures, datetime, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import base64, concurrent.futures, datetime, json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 ASSETS_DIR = os.path.expanduser("~/.ultra-kit/assets")
 GSAP_SRC = os.path.join(ASSETS_DIR, "gsap.min.js")
@@ -42,14 +42,57 @@ def get_api_key():
     return key
 
 
+_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+_TOKEN_LOCK = threading.Lock()
+
+
 def get_gcp_access_token():
+    """Fetch GCP OAuth2 access token via direct refresh POST (~150ms, 45m cache), fallback to gcloud CLI."""
+    adc_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or (ULTRA1_ADC if os.path.exists(ULTRA1_ADC) else "")
+    now = time.time()
+    with _TOKEN_LOCK:
+        cached = _TOKEN_CACHE.get(adc_path)
+        if cached and cached[1] - now > 120:
+            return cached[0]
+
+    if adc_path and os.path.isfile(adc_path):
+        try:
+            cred = json.load(open(adc_path, encoding="utf-8"))
+            if cred.get("type") == "authorized_user" and cred.get("refresh_token") and cred.get("client_id") and cred.get("client_secret"):
+                body = urllib.parse.urlencode({
+                    "client_id": cred["client_id"],
+                    "client_secret": cred["client_secret"],
+                    "refresh_token": cred["refresh_token"],
+                    "grant_type": "refresh_token",
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    "https://oauth2.googleapis.com/token",
+                    data=body,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    tok_data = json.loads(r.read().decode("utf-8"))
+                tok = str(tok_data.get("access_token") or "").strip()
+                if tok:
+                    ttl = min(int(tok_data.get("expires_in") or 3600), 3300)
+                    with _TOKEN_LOCK:
+                        _TOKEN_CACHE[adc_path] = (tok, time.time() + ttl)
+                    return tok
+        except Exception:
+            pass
+
     env = os.environ.copy()
     if os.path.exists(ULTRA1_ADC):
-        env["GOOGLE_APPLICATION_CREDENTIALS"] = ULTRA1_ADC
-    return subprocess.check_output(
+        env.setdefault("GOOGLE_APPLICATION_CREDENTIALS", ULTRA1_ADC)
+    tok = subprocess.check_output(
         ["gcloud", "auth", "application-default", "print-access-token"],
         env=env, text=True,
     ).strip()
+    if tok:
+        with _TOKEN_LOCK:
+            _TOKEN_CACHE[adc_path] = (tok, time.time() + 2700)
+    return tok
 
 
 def ffprobe_info(path):

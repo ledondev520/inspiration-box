@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import datetime as dt
 import email.utils
-import gzip
 import hashlib
 import hmac
-import mimetypes
 import re
 from http import HTTPStatus
 from pathlib import Path
@@ -15,10 +13,12 @@ from urllib.parse import quote, unquote
 from xml.sax.saxutils import escape as xml_esc
 
 import drive_proxy
+import fast_cache
 
 AUDIO_RSS_EXTS = frozenset({".mp3", ".m4a"})
 TZ_CST = dt.timezone(dt.timedelta(hours=8))
-_RSS_CACHE: dict[tuple, tuple[bytes, bytes, str]] = {}
+_RSS_CACHE = fast_cache.EncodedRespCache(max_entries=12)
+_RSS_SF = fast_cache.SingleFlight()
 
 
 def derive_guest_rss_token(share_token: str, session_secret: str, rss_token: str) -> str:
@@ -96,9 +96,11 @@ def _audio_entry_info(media_dir: Path, audio_obj: dict) -> tuple[str, int, float
     if not fname or Path(fname).suffix.lower() not in AUDIO_RSS_EXTS:
         return None
     fp = media_dir / fname
-    if fp.is_file():
+    try:
         st = fp.stat()
         return fname, st.st_size, st.st_mtime
+    except OSError:
+        pass
     cold_size = int(audio_obj.get("size_bytes") or 0)
     if cold_size > 0 and (drive_proxy.DRIVE_PROXY_URL or (drive_proxy.COLD_CACHE_DIR / fname).is_file()):
         return fname, cold_size, 0.0
@@ -133,7 +135,6 @@ def _build_rss_xml(manifest: dict, published_dir: Path, base_url: str, token: st
 
     items_entries: list[tuple[float, str]] = []
 
-    # Optional Half-Time / Full-Series mega podcast in meta.midterm (owner only)
     midterm = None if is_guest else (manifest.get("meta") or {}).get("midterm")
     if isinstance(midterm, dict) and isinstance(midterm.get("audio"), dict):
         minfo = _audio_entry_info(media_dir, midterm["audio"])
@@ -329,11 +330,7 @@ def handle_get(
             dismissed = _dismissed_runs(read_feedback)
             ep_count = _count_rss_episodes(load_manifest(), published_dir, exclude_runs=dismissed, include_midterm=False)
             handler.send_json(200, {
-                "enabled": True,
-                "role": "guest",
-                "feed_url": feed_url,
-                "apple_url": apple_url,
-                "episode_count": ep_count,
+                "enabled": True, "role": "guest", "feed_url": feed_url, "apple_url": apple_url, "episode_count": ep_count,
             })
             return True
         if role != "owner":
@@ -347,16 +344,11 @@ def handle_get(
         apple_url = re.sub(r"^https?://", "podcast://", feed_url)
         ep_count = _count_rss_episodes(load_manifest(), published_dir)
         handler.send_json(200, {
-            "enabled": True,
-            "role": "owner",
-            "rss_token": rss_token,
-            "feed_url": feed_url,
-            "apple_url": apple_url,
-            "episode_count": ep_count,
+            "enabled": True, "role": "owner", "rss_token": rss_token,
+            "feed_url": feed_url, "apple_url": apple_url, "episode_count": ep_count,
         })
         return True
 
-    # Alias: /podcast.xml?token=<rss_token_or_guest_rss_token>
     if path in ("/podcast.xml", "/rss.xml"):
         cand = (qs.get("token", [""])[0] or "").strip()
         tok_role = _match_rss_token(cand, rss_token, guest_tok)
@@ -396,7 +388,6 @@ def handle_get(
         handler.serve_file(cover, cache_control="private, max-age=86400", head_only=head_only)
         return True
 
-    # Strictly audio-only private media stream (.mp3 / .m4a), with 30 TB Drive cold fallback
     fname = m_rss.group(3) or ""
     if is_g and _is_guest_blocked_audio(fname, load_manifest(), _dismissed_runs(read_feedback)):
         handler.send_json(404, {"error": "audio_not_found"})
@@ -407,14 +398,10 @@ def handle_get(
             return True
         handler.send_json(404, {"error": "audio_not_found"})
         return True
-    if accel_prefix:
-        ctype, _ = mimetypes.guess_type(str(fpath))
-        handler.send_response(HTTPStatus.OK)
-        handler.send_header("Content-Type", ctype or "audio/mpeg")
-        handler.send_header("Cache-Control", "private, max-age=86400")
-        handler.send_header("X-Accel-Redirect", f"{accel_prefix.rstrip('/')}/{quote(fpath.name)}")
-        handler.send_header("Content-Length", "0")
-        handler.end_headers()
+    if fast_cache.try_serve_accel_or_sidecar(
+        handler, fpath, accel_prefix=accel_prefix, accel_rel=fpath.name,
+        cache_control="private, max-age=86400", head_only=head_only,
+    ):
         return True
     handler.serve_file(fpath, cache_control="private, max-age=86400", head_only=head_only)
     return True
@@ -428,33 +415,16 @@ def _serve_feed(handler, head_only: bool, rss_token: str, published_dir: Path, l
     ck = (str(meta.get("updated_at") or ""), len(manifest.get("items") or ()), bool(is_guest), excl_key, base, rss_token)
     hit = _RSS_CACHE.get(ck)
     if hit is None:
-        raw = _build_rss_xml(manifest, published_dir, base, rss_token, is_guest=is_guest, exclude_runs=exclude_runs)
-        gz = gzip.compress(raw, compresslevel=6)
-        etag = f'W/"rss-{hashlib.sha1(raw).hexdigest()[:14]}"'
-        if len(_RSS_CACHE) > 8:
-            _RSS_CACHE.clear()
-        _RSS_CACHE[ck] = (raw, gz, etag)
-    else:
-        raw, gz, etag = hit
-    if handler._etag_matches(etag):
-        handler.send_response(HTTPStatus.NOT_MODIFIED)
-        handler.send_header("ETag", etag)
-        handler.send_header("Cache-Control", "private, max-age=180")
-        handler.end_headers()
-        return True
-    want_gz = handler.client_wants_gzip(brotli_handled=True) if hasattr(handler, "client_wants_gzip") else ("gzip" in handler.headers.get("Accept-Encoding", "").lower())
-    body = gz if want_gz else raw
-    handler.send_response(HTTPStatus.OK)
-    handler.send_header("Content-Type", "application/rss+xml; charset=utf-8")
-    if want_gz:
-        handler.send_header("Content-Encoding", "gzip")
-        handler.send_header("Vary", "Accept-Encoding")
-    handler.send_header("ETag", etag)
-    handler.send_header("Cache-Control", "private, max-age=180")
-    if not handler.is_https():
-        handler.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
-    handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    if not head_only:
-        handler.wfile.write(body)
+        def _build():
+            raw = _build_rss_xml(manifest, published_dir, base, rss_token, is_guest=is_guest, exclude_runs=exclude_runs)
+            raw, gz, br = fast_cache.compress_variants(raw, min_size=512)
+            etag = f'W/"rss-{hashlib.sha1(raw).hexdigest()[:14]}"'
+            return _RSS_CACHE.put(ck, (raw, gz, br, etag))
+        hit = _RSS_SF.do(ck, _build)
+    raw, gz, br, etag = hit
+    extra = {"X-Robots-Tag": "noindex, nofollow, noarchive"} if not handler.is_https() else None
+    fast_cache.send_encoded_bytes(
+        handler, HTTPStatus.OK, "application/rss+xml; charset=utf-8", raw, gz, br,
+        etag=etag, cache_control="private, max-age=180", extra_headers=extra, head_only=head_only,
+    )
     return True

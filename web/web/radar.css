@@ -49,6 +49,8 @@
   border: 1px solid var(--line, #e6e6e1);
   border-radius: 14px;
   padding: 13px 14px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 92px;
 }
 .radar-main {
   min-width: 0;

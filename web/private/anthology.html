@@ -7,6 +7,13 @@
   <meta name="theme-color" content="#f6f6f3">
   <title>36 期灵感盒典藏年鉴</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <script>
+    (function(){
+      try {
+        window.__anthBoot = fetch("api/anthology", { credentials: "same-origin" }).catch(function(){ return null; });
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="gpu-lab.css">
   <link rel="stylesheet" href="anthology.css">
 </head>
@@ -37,7 +44,7 @@
     <section id="anth-stage" aria-live="polite"></section>
   </main>
 
-  <script src="gpu-lab.js"></script>
-  <script src="anthology-page.js"></script>
+  <script src="gpu-lab.js" defer></script>
+  <script src="anthology-page.js" defer></script>
 </body>
 </html>

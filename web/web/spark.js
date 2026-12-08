@@ -44,46 +44,35 @@
     }
   }
 
+  async function postJson(path, body, ms) {
+    const opts = { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    const r = ms ? await apiWithTimeout(path, opts, ms) : await st.api(path, opts);
+    return { r, j: await r.json() };
+  }
+
   function fmtChars(n) {
     const num = Number(n || 0);
-    if (!num) return "";
-    return num >= 1000 ? `${(num / 1000).toFixed(1)}k字` : `${num}字`;
+    return !num ? "" : (num >= 1000 ? `${(num / 1000).toFixed(1)}k字` : `${num}字`);
   }
 
   const st = {
-    isGuest: false,
-    daily: null,
-    dailyRefresh: 0,
-    mode: "serendipity",
-    collision: null,
-    ignited: null,
-    anchorRun: null,
-    inbox: [],
-    inboxLoaded: false,
-    clipCache: {},
-    pollTimer: null,
-    pollCount: 0,
-    capsules: null,
-    clipAudio: null,
-    clipBtn: null,
-    api: null,
-    onOpenDetail: null,
-    onGoSpark: null,
-    onToast: null,
-    onInboxCount: null,
+    isGuest: false, daily: null, dailyRefresh: 0, mode: "serendipity", collision: null, ignited: null, anchorRun: null,
+    inbox: [], inboxLoaded: false, clipCache: {}, pollTimer: null, pollCount: 0, capsules: null, clipAudio: null, clipBtn: null,
+    api: null, onOpenDetail: null, onGoSpark: null, onToast: null, onInboxCount: null,
   };
 
-  function configure(opts) {
-    Object.assign(st, opts || {});
-  }
+  function configure(opts) { Object.assign(st, opts || {}); }
+  function updateInboxBadge(n) { if (typeof st.onInboxCount === "function") st.onInboxCount(n); }
 
-  function updateInboxBadge(n) {
-    if (typeof st.onInboxCount === "function") st.onInboxCount(n);
-  }
-
+  let sharedClipAudio = null;
   function stopClipAudio() {
-    if (st.clipAudio) { try { st.clipAudio.pause(); } catch (_) {} st.clipAudio = null; }
+    if (sharedClipAudio) { try { sharedClipAudio.pause(); sharedClipAudio.currentTime = 0; } catch (_) {} }
     if (st.clipBtn) { st.clipBtn.classList.remove("playing"); st.clipBtn = null; }
+  }
+
+  function inboxSig(list) {
+    if (!Array.isArray(list)) return "";
+    return list.map((x) => `${x.id}:${x.ingest_status || ""}:${x.clip_chars || 0}:${(x.new_clues || []).length}:${x.blueprint ? 1 : 0}`).join("|");
   }
 
   async function fetchInbox(force) {
@@ -95,6 +84,7 @@
         st.inbox = j.items;
         st.inboxLoaded = true;
         updateInboxBadge(st.inbox.length);
+        if (window.SBoxCache) window.SBoxCache.saveSub("inbox", st.inbox);
       }
     } catch (_) {}
     return st.inbox;
@@ -105,12 +95,7 @@
     if (!val) throw new Error("empty");
     const parsed = extractUrlAndNote(val);
     if (parsed.url) {
-      const r = await apiWithTimeout("api/spark/ingest", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: parsed.url, note: parsed.note }),
-      }, 30000);
-      const j = await r.json();
+      const { r, j } = await postJson("api/spark/ingest", { url: parsed.url, note: parsed.note }, 30000);
       if (!r.ok || !j.ok) throw new Error(j.error || "ingest_failed");
       st.inbox = [j.item, ...st.inbox.filter((x) => x.id !== j.item.id)];
       st.inboxLoaded = true;
@@ -118,16 +103,10 @@
       return {
         item: j.item, isLink: true, duplicate: Boolean(j.duplicate),
         digested: Boolean(j.digested), queuedHeavy: Boolean(j.queued_heavy),
-        parsing: Boolean(j.parsing), ingestError: String(j.ingest_error || ""),
-        message: String(j.message || ""),
+        parsing: Boolean(j.parsing), ingestError: String(j.ingest_error || ""), message: String(j.message || ""),
       };
     }
-    const r = await apiWithTimeout("api/spark/inbox", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(Object.assign({ text: val, tag: "随手记" }, extra || {})),
-    }, 20000);
-    const j = await r.json();
+    const { r, j } = await postJson("api/spark/inbox", Object.assign({ text: val, tag: "随手记" }, extra || {}), 20000);
     if (!r.ok || !j.ok) throw new Error(j.error || "save_failed");
     st.inbox = [j.item, ...st.inbox.filter((x) => x.id !== j.item.id)];
     st.inboxLoaded = true;
@@ -136,12 +115,7 @@
   }
 
   async function reingestSpark(id, url) {
-    const r = await apiWithTimeout("api/spark/ingest", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, spark_id: id, force: true }),
-    }, 30000);
-    const j = await r.json();
+    const { r, j } = await postJson("api/spark/ingest", { url, spark_id: id, force: true }, 30000);
     if (!r.ok || !j.ok) throw new Error(j.error || "解析失败，请重试");
     if (j.item) {
       delete st.clipCache[id];
@@ -152,12 +126,7 @@
   }
 
   async function removeSparkItem(id) {
-    const r = await st.api("api/spark/inbox/delete", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id }),
-    });
-    const j = await r.json();
+    const { r, j } = await postJson("api/spark/inbox/delete", { id });
     if (r.ok && j.ok) {
       st.inbox = st.inbox.filter((x) => x.id !== id);
       updateInboxBadge(st.inbox.length);
@@ -168,23 +137,8 @@
   function renderBlueprintHtml(bp) {
     if (!bp || !bp.title) return "";
     const refs = Array.isArray(bp.refs) && bp.refs.length
-      ? `<div class="bp-row"><b>${st.isGuest ? "关联往期" : "借用老笔记"}</b>${bp.refs.map((x) => `《${esc(x.title)}》`).join("、")}</div>`
-      : "";
-    return `
-      <div class="bp-card">
-        <div class="bp-head">
-          <span class="bp-title">${esc(bp.title)}</span>
-          <button type="button" class="idea-save-btn" data-copy-bp="${esc(bp.build_prompt || "")}">${ico("ext", 11)} 复制给 AI 开干</button>
-        </div>
-        <div class="bp-row"><b>谁会买单</b>${esc(bp.who_pays)}</div>
-        <div class="bp-row"><b>最简只做 2 件事</b>
-          <ol class="bp-list">${(bp.mvp_two || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ol>
-        </div>
-        <div class="bp-row"><b>今晚先干这步</b>${esc(bp.first_step)}</div>
-        <div class="bp-row"><b>小心这个坑</b>${esc(bp.pitfall)}</div>
-        ${refs}
-      </div>
-    `;
+      ? `<div class="bp-row"><b>${st.isGuest ? "关联往期" : "借用老笔记"}</b>${bp.refs.map((x) => `《${esc(x.title)}》`).join("、")}</div>` : "";
+    return `<div class="bp-card"><div class="bp-head"><span class="bp-title">${esc(bp.title)}</span><button type="button" class="idea-save-btn" data-copy-bp="${esc(bp.build_prompt || "")}">${ico("ext", 11)} 复制给 AI 开干</button></div><div class="bp-row"><b>谁会买单</b>${esc(bp.who_pays)}</div><div class="bp-row"><b>最简只做 2 件事</b><ol class="bp-list">${(bp.mvp_two || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ol></div><div class="bp-row"><b>今晚先干这步</b>${esc(bp.first_step)}</div><div class="bp-row"><b>小心这个坑</b>${esc(bp.pitfall)}</div>${refs}</div>`;
   }
 
   function bindCopyBp(root) {
@@ -192,12 +146,8 @@
       if (btn.dataset.boundCopy) return;
       btn.dataset.boundCopy = "1";
       btn.addEventListener("click", async () => {
-        try {
-          await H.copyText(btn.dataset.copyBp || "");
-          if (st.onToast) st.onToast("已复制动手方案，直接发给 AI 就能出原型");
-        } catch (_) {
-          if (st.onToast) st.onToast("复制失败");
-        }
+        try { await H.copyText(btn.dataset.copyBp || ""); if (st.onToast) st.onToast("已复制动手方案，直接发给 AI 就能出原型"); }
+        catch (_) { if (st.onToast) st.onToast("复制失败"); }
       });
     });
   }
@@ -206,12 +156,7 @@
     if (!slotEl || !st.api) return;
     slotEl.innerHTML = '<div class="skeleton-block" style="height:82px;margin-top:8px;"></div>';
     try {
-      const r = await st.api("api/spark/blueprint", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const j = await r.json();
+      const { r, j } = await postJson("api/spark/blueprint", payload);
       if (!r.ok || !j.ok) throw new Error(j.error || "生成方案失败，请重试。");
       slotEl.innerHTML = renderBlueprintHtml(j);
       bindCopyBp(slotEl);
@@ -226,9 +171,37 @@
   }
 
   /* 1. Compact Horizontal Home Daily Strip */
+  function seedDaily(d) { if (d) st.daily = d; }
+  function renderDailyDom(container, d) {
+    if (!d) { container.innerHTML = ""; return; }
+    const col = d.collision;
+    const isl = d.island;
+    container.dataset.sparkBound = "1";
+    container.innerHTML = H.buildDailyStripHtml ? H.buildDailyStripHtml(d) : "";
+    container.querySelector("[data-daily-shuffle]")?.addEventListener("click", () => mountDailyStrip(container, true));
+    container.querySelectorAll("[data-daily-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const act = btn.dataset.dailyAct;
+        if (act === "inbox") { openCaptureSheet(); return; }
+        if (act === "collide" && col) {
+          st.collision = col; st.ignited = null; st.anchorRun = null;
+          if (st.onGoSpark) st.onGoSpark({ autoIgnite: true });
+          return;
+        }
+        if (act === "island") {
+          st.mode = "island"; st.collision = null; st.ignited = null; st.anchorRun = null;
+          if (st.onGoSpark) st.onGoSpark({ reload: true });
+        }
+      });
+    });
+  }
   async function mountDailyStrip(container, forceRefresh) {
     if (!container || !st.api) return;
     if (forceRefresh) st.dailyRefresh += 1;
+    if (!st.daily && !forceRefresh && window.SBoxCache) {
+      const saved = await window.SBoxCache.getSub("daily");
+      if (saved) { st.daily = saved; renderDailyDom(container, saved); }
+    }
     if (!st.daily || forceRefresh) {
       try {
         const r = await st.api(`api/spark/daily?refresh=${st.dailyRefresh}`);
@@ -236,63 +209,14 @@
         if (r.ok && j.ok) {
           st.daily = j;
           updateInboxBadge(j.inbox_count || 0);
+          if (window.SBoxCache) window.SBoxCache.saveSub("daily", j);
         }
       } catch (_) {
-        container.innerHTML = "";
+        if (!st.daily) container.innerHTML = "";
         return;
       }
     }
-    const d = st.daily;
-    if (!d) { container.innerHTML = ""; return; }
-    const col = d.collision;
-    const isl = d.island;
-    const inboxN = st.inboxLoaded ? st.inbox.length : (d.inbox_count || 0);
-
-    container.innerHTML = `
-      <section class="daily-strip" aria-label="今天撞点新想法">
-        <div class="daily-head">
-          <div class="daily-title">${ico("collide", 15)} 今日撞点子</div>
-          <div class="daily-actions">
-            <button type="button" class="daily-ico-btn" data-daily-shuffle title="换一组" aria-label="换一组">${ico("shuffle", 16)}</button>
-          </div>
-        </div>
-        <div class="daily-grid">
-          ${col ? `
-            <button type="button" class="daily-card" data-daily-act="collide">
-              <span class="daily-card-k"><span>跨界对撞</span><span class="mono">${col.similarity_pct}%</span></span>
-              <span class="daily-card-t">${esc(col.card_a.title)} × ${esc(col.card_b.title)}</span>
-            </button>` : ""}
-          ${isl ? `
-            <button type="button" class="daily-card" data-daily-act="island">
-              <span class="daily-card-k"><span>重温老笔记</span><span class="mono">压箱底</span></span>
-              <span class="daily-card-t">${esc(isl.title)}</span>
-              ${isl.nearest_title ? `<span class="daily-card-s">搭档：${esc(isl.nearest_title)}</span>` : ""}
-            </button>` : ""}
-        </div>
-      </section>
-    `;
-
-    container.querySelector("[data-daily-shuffle]")?.addEventListener("click", () => mountDailyStrip(container, true));
-    container.querySelectorAll("[data-daily-act]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const act = btn.dataset.dailyAct;
-        if (act === "inbox") { openCaptureSheet(); return; }
-        if (act === "collide" && col) {
-          st.collision = col;
-          st.ignited = null;
-          st.anchorRun = null;
-          if (st.onGoSpark) st.onGoSpark({ autoIgnite: true });
-          return;
-        }
-        if (act === "island") {
-          st.mode = "island";
-          st.collision = null;
-          st.ignited = null;
-          st.anchorRun = null;
-          if (st.onGoSpark) st.onGoSpark({ reload: true });
-        }
-      });
-    });
+    renderDailyDom(container, st.daily);
   }
 
   /* 2. Spark Lab Tab (Plain-Language Collider + Blueprint + Growing Inbox + Link Ingest) */
@@ -424,17 +348,9 @@
     if (btn) { btn.disabled = true; btn.innerHTML = `${ico("collide", 14)} 正在凑点子...`; }
     if (out) out.innerHTML = '<div class="ignite-box"><div class="skeleton-block" style="height:90px;"></div></div>';
     try {
-      const r = await st.api("api/spark/ignite", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kind: "collide",
-          card_a: st.collision.card_a,
-          card_b: st.collision.card_b,
-          force: Boolean(force),
-        }),
+      const { r, j } = await postJson("api/spark/ignite", {
+        kind: "collide", card_a: st.collision.card_a, card_b: st.collision.card_b, force: Boolean(force),
       });
-      const j = await r.json();
       if (r.ok && j.ok) st.ignited = j;
       else if (st.onToast) st.onToast(j.error || "没撞出来，再点一次试试");
     } catch (_) {
@@ -577,12 +493,20 @@
       return;
     }
     st.pollTimer = setTimeout(async () => {
+      if (document.hidden) {
+        const resume = () => { if (!document.hidden) { document.removeEventListener("visibilitychange", resume); scheduleParsingPoll(container); } };
+        document.addEventListener("visibilitychange", resume);
+        return;
+      }
       st.pollCount += 1;
+      const beforeSig = inboxSig(st.inbox);
       await fetchInbox(true);
       const slot = container && container.querySelector("#inbox-list-slot");
       if (slot && document.body.contains(slot)) {
-        slot.innerHTML = renderInboxListHtml();
-        bindInboxActions(container);
+        if (inboxSig(st.inbox) !== beforeSig) {
+          slot.innerHTML = renderInboxListHtml();
+          bindInboxActions(container);
+        }
         scheduleParsingPoll(container);
       }
     }, 3000);
@@ -682,12 +606,7 @@
         const sid = btn.dataset.growSpark;
         btn.disabled = true;
         try {
-          const r = await st.api("api/spark/grow", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: sid }),
-          });
-          const j = await r.json();
+          const { r, j } = await postJson("api/spark/grow", { id: sid });
           if (r.ok && j.ok && j.item) {
             st.inbox = st.inbox.map((x) => (x.id === sid ? j.item : x));
             renderSparkInner(container);
@@ -702,8 +621,29 @@
 
   async function mountSparkView(container, opts) {
     const o = opts || {};
-    if (!st.isGuest) await fetchInbox(true);
+    if (o.mode) { st.mode = o.mode; st.collision = null; st.ignited = null; st.anchorRun = null; }
+    if (o.fromDaily && st.daily && st.daily.collision) { st.collision = st.daily.collision; st.ignited = null; st.anchorRun = null; }
+    if (!st.isGuest && !st.inboxLoaded && window.SBoxCache) {
+      const cachedInbox = await window.SBoxCache.getSub("inbox");
+      if (Array.isArray(cachedInbox) && cachedInbox.length) {
+        st.inbox = cachedInbox;
+        updateInboxBadge(st.inbox.length);
+      }
+    }
+    // Render immediately (0ms tab switch) and revalidate inbox in background
     renderSparkInner(container);
+    if (!st.isGuest) {
+      const prevSig = inboxSig(st.inbox);
+      fetchInbox(true).then(() => {
+        if (inboxSig(st.inbox) === prevSig) return;
+        const slot = container && container.querySelector("#inbox-list-slot");
+        if (slot && document.body.contains(slot)) {
+          slot.innerHTML = renderInboxListHtml();
+          bindInboxActions(container);
+          scheduleParsingPoll(container);
+        }
+      });
+    }
     if (o.anchorRun) {
       st.anchorRun = Number(o.anchorRun);
       await loadCollision(container, { autoIgnite: Boolean(o.autoIgnite) });
@@ -750,12 +690,7 @@
         out.classList.remove("hidden");
         out.innerHTML = '<div class="skeleton-block" style="height:68px;"></div>';
         try {
-          const r = await st.api("api/spark/ignite", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ kind: "challenge", run_number: item.run_number, angle }),
-          });
-          const j = await r.json();
+          const { r, j } = await postJson("api/spark/ignite", { kind: "challenge", run_number: item.run_number, angle });
           if (!r.ok || !j.ok) throw new Error(j.error || "没想出来，请再试一次。");
           out.innerHTML = `
             <div class="spark-ideas">
@@ -812,13 +747,27 @@
   async function mountCapsules(container) {
     if (!container || !st.api) return;
     stopClipAudio();
+    if (!st.capsules && window.SBoxCache) {
+      const saved = await window.SBoxCache.getSub("capsules");
+      if (Array.isArray(saved) && saved.length) st.capsules = saved;
+    }
     if (!st.capsules) {
       container.innerHTML = '<div class="skeleton-block" style="height:180px;"></div>';
       try {
         const r = await st.api("api/spark/capsules");
         const j = await r.json();
-        if (r.ok && j.ok && Array.isArray(j.capsules)) st.capsules = j.capsules;
+        if (r.ok && j.ok && Array.isArray(j.capsules)) {
+          st.capsules = j.capsules;
+          if (window.SBoxCache) window.SBoxCache.saveSub("capsules", st.capsules);
+        }
       } catch (_) {}
+    } else {
+      st.api("api/spark/capsules").then((r) => r.ok ? r.json() : null).then((j) => {
+        if (j && j.ok && Array.isArray(j.capsules)) {
+          st.capsules = j.capsules;
+          if (window.SBoxCache) window.SBoxCache.saveSub("capsules", st.capsules);
+        }
+      }).catch(() => {});
     }
     const caps = st.capsules || [];
     if (!caps.length) {
@@ -878,15 +827,19 @@
     });
     container.querySelectorAll("[data-cap-clip]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const src = `media/${encodeURIComponent(btn.dataset.capClip)}`;
-        if (st.clipBtn === btn && st.clipAudio) { stopClipAudio(); return; }
+        const src = H.mediaUrl ? H.mediaUrl(btn.dataset.capClip) : `media/${encodeURIComponent(btn.dataset.capClip)}`;
+        if (st.clipBtn === btn && sharedClipAudio && !sharedClipAudio.paused) { stopClipAudio(); return; }
         stopClipAudio();
-        const a = new Audio(src);
-        st.clipAudio = a;
+        if (!sharedClipAudio) {
+          sharedClipAudio = new Audio();
+          sharedClipAudio.preload = "none";
+          sharedClipAudio.addEventListener("ended", stopClipAudio);
+          sharedClipAudio.addEventListener("error", stopClipAudio);
+        }
+        sharedClipAudio.src = src;
         st.clipBtn = btn;
         btn.classList.add("playing");
-        a.addEventListener("ended", stopClipAudio);
-        a.play().catch(stopClipAudio);
+        sharedClipAudio.play().catch(stopClipAudio);
       });
     });
   }
@@ -960,15 +913,7 @@
   }
 
   window.SBoxSpark = {
-    configure,
-    fetchInbox,
-    mountDailyStrip,
-    mountSparkView,
-    mountDetailChallenge,
-    mountCapsules,
-    stopClipAudio,
-    openCaptureSheet,
-    closeCaptureSheet,
-    bindCaptureSheet,
+    configure, seedDaily, fetchInbox, mountDailyStrip, mountSparkView,
+    mountDetailChallenge, mountCapsules, stopClipAudio, openCaptureSheet, closeCaptureSheet, bindCaptureSheet,
   };
 })();

@@ -1,4 +1,4 @@
-/* AIHOT + Fresh Radar panel for Inspiration Box (daylight 390px, minimal linear icons). */
+/* AIHOT + Fresh Radar panel for Inspiration Box (IDB SWR instant render + diff skip, daylight 390px linear icons). */
 (function () {
   const I_BOLT = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>';
   const I_CHECK = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm-1.1 14.2-4-4 1.4-1.4 2.6 2.6 5.2-5.2 1.4 1.4z"/></svg>';
@@ -9,6 +9,14 @@
 
   function esc(s) {
     return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function dataSig(d) {
+    if (!d) return "";
+    const items = Array.isArray(d.items) ? d.items : [];
+    const qCnt = items.filter((x) => x.queued).length;
+    const uCnt = items.filter((x) => x.used_run).length;
+    return `${d.updated_at || ""}|${items.length}|${qCnt}|${uCnt}`;
   }
 
   function showToast(msg) {
@@ -86,9 +94,7 @@
       });
     });
     container.querySelectorAll("[data-open-run]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        location.hash = `#r${btn.dataset.openRun}`;
-      });
+      btn.addEventListener("click", () => { location.hash = `#r${btn.dataset.openRun}`; });
     });
     container.querySelectorAll("[data-radar-queue]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -110,6 +116,7 @@
             btn.classList.add("queued");
             btn.innerHTML = I_CHECK;
             btn.title = "已在深挖队列";
+            if (window.SBoxCache) window.SBoxCache.saveSub("radar", cache);
             showToast(data.message || "已投入 VIP 深挖队列");
           } else {
             btn.disabled = false;
@@ -125,12 +132,20 @@
 
   async function mount(container, opts) {
     const role = (opts && opts.role) || "owner";
+    if (!cache && window.SBoxCache) {
+      const saved = await window.SBoxCache.getSub("radar");
+      if (saved) cache = saved;
+    }
+    const prevSig = dataSig(cache);
     render(container, role);
     try {
       const resp = await fetch("api/radar/aihot", { credentials: "same-origin" });
       if (resp.ok) {
-        cache = await resp.json();
-        render(container, role);
+        const fresh = await resp.json();
+        const nextSig = dataSig(fresh);
+        cache = fresh;
+        if (window.SBoxCache) window.SBoxCache.saveSub("radar", fresh);
+        if (nextSig !== prevSig) render(container, role);
       }
     } catch (_) {
       if (!cache) container.innerHTML = '<div class="radar-empty">热点加载失败</div>';

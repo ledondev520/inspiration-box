@@ -10,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 
+import fast_cache
 import rag_routes
 
 _CACHE_LOCK = threading.Lock()
@@ -43,6 +44,8 @@ def _cache_path(data_dir: Path) -> Path:
 def _read_cache_locked(data_dir: Path) -> dict:
     global _CACHE_MEM
     cpath = _cache_path(data_dir)
+    if _CACHE_MEM and _CACHE_MEM[0] == str(cpath) and _CACHE_MEM[1] == -1:
+        return _CACHE_MEM[3]
     if not cpath.is_file():
         return {"entries": {}}
     try:
@@ -50,7 +53,7 @@ def _read_cache_locked(data_dir: Path) -> dict:
         key = (str(cpath), st.st_mtime_ns, st.st_size)
         if _CACHE_MEM and _CACHE_MEM[:3] == key:
             return _CACHE_MEM[3]
-        obj = json.loads(cpath.read_text(encoding="utf-8"))
+        obj = fast_cache.fast_loads(cpath.read_bytes())
         if isinstance(obj, dict):
             _CACHE_MEM = (key[0], key[1], key[2], obj)
             return obj
@@ -77,15 +80,8 @@ def _cache_set(data_dir: Path, key: str, value: dict) -> None:
                 entries.pop(k_drop, None)
         payload = {"entries": entries}
         cpath = _cache_path(data_dir)
-        try:
-            cpath.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cpath.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-            os.replace(tmp, cpath)
-            st = cpath.stat()
-            _CACHE_MEM = (str(cpath), st.st_mtime_ns, st.st_size, payload)
-        except Exception:
-            _CACHE_MEM = None
+        _CACHE_MEM = (str(cpath), -1, len(entries), payload)
+        fast_cache.SHARED_DEBOUNCED_WRITER.schedule(cpath, fast_cache.fast_dumps_bytes(payload))
 
 
 def _handle_starmap_bridge(data_dir: Path, body: dict, t0: float) -> tuple[int, dict]:

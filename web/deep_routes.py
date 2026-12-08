@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import threading
+from http import HTTPStatus
 from pathlib import Path
 
+import fast_cache
 import lab_routes
 
 TZ_CST = dt.timezone(dt.timedelta(hours=8))
 DEEP_LOCK = threading.Lock()
 VALID_TARGETS = ("jules", "flow")
 VALID_STATUSES = {"idle", "queued", "running", "ready", "pr_ready", "needs_auth", "failed"}
+_DEEP_RESP_CACHE = fast_cache.EncodedRespCache(max_entries=8)
 
 
 def _jobs_path(data_dir: Path) -> Path:
@@ -22,14 +26,9 @@ def _jobs_path(data_dir: Path) -> Path:
 
 def _read_jobs_unlocked(data_dir: Path) -> dict:
     p = _jobs_path(data_dir)
-    if not p.is_file():
-        return {"jobs": {}}
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("jobs"), dict):
-            return data
-    except Exception:
-        pass
+    obj, _ = fast_cache.SHARED_JSON_CACHE.get(p, lambda: {"jobs": {}})
+    if isinstance(obj, dict) and isinstance(obj.get("jobs"), dict):
+        return obj
     return {"jobs": {}}
 
 
@@ -39,11 +38,16 @@ def _write_jobs_unlocked(data_dir: Path, data: dict) -> None:
     tmp = p.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, p)
+    fast_cache.SHARED_JSON_CACHE.put_after_write(p, data)
+    _DEEP_RESP_CACHE.clear()
 
 
 def read_deep_jobs(data_dir: Path) -> dict:
-    with DEEP_LOCK:
-        return _read_jobs_unlocked(data_dir).get("jobs", {})
+    p = _jobs_path(data_dir)
+    obj, _ = fast_cache.SHARED_JSON_CACHE.get(p, lambda: {"jobs": {}})
+    if isinstance(obj, dict) and isinstance(obj.get("jobs"), dict):
+        return obj["jobs"]
+    return {}
 
 
 def _default_slot() -> dict:
@@ -55,10 +59,13 @@ def enqueue_deep_job(data_dir: Path, run_number: int, note: str = "", targets: l
     req_targets = [t for t in (targets or list(VALID_TARGETS)) if t in VALID_TARGETS] or list(VALID_TARGETS)
     now_iso = dt.datetime.now(TZ_CST).isoformat(timespec="seconds")
     with DEEP_LOCK:
-        data = _read_jobs_unlocked(data_dir)
-        jobs = data.setdefault("jobs", {})
-        entry = jobs.get(key)
-        if not isinstance(entry, dict):
+        raw = _read_jobs_unlocked(data_dir)
+        data = {"jobs": dict(raw.get("jobs") or {})}
+        jobs = data["jobs"]
+        orig_entry = jobs.get(key)
+        if isinstance(orig_entry, dict):
+            entry = dict(orig_entry)
+        else:
             entry = {
                 "run_number": run_number,
                 "note": note,
@@ -88,10 +95,13 @@ def update_deep_job(data_dir: Path, run_number: int, patch: dict) -> dict:
     key = str(run_number)
     now_iso = dt.datetime.now(TZ_CST).isoformat(timespec="seconds")
     with DEEP_LOCK:
-        data = _read_jobs_unlocked(data_dir)
-        jobs = data.setdefault("jobs", {})
-        entry = jobs.get(key)
-        if not isinstance(entry, dict):
+        raw = _read_jobs_unlocked(data_dir)
+        data = {"jobs": dict(raw.get("jobs") or {})}
+        jobs = data["jobs"]
+        orig_entry = jobs.get(key)
+        if isinstance(orig_entry, dict):
+            entry = dict(orig_entry)
+        else:
             entry = {
                 "run_number": run_number,
                 "note": "",
@@ -145,8 +155,21 @@ def handle_get(handler, path: str, head_only: bool, data_dir: Path, published_di
         if role != "owner":
             handler.send_json(403, {"error": "owner_only"})
             return True
-        jobs = read_deep_jobs(data_dir)
-        handler.send_json(200, {"ok": True, "jobs": jobs, "summary": summarize_jobs(jobs)}, cache_control="private, no-store")
+        p = _jobs_path(data_dir)
+        obj, sig = fast_cache.SHARED_JSON_CACHE.get(p, lambda: {"jobs": {}})
+        ck = (str(p), sig)
+        hit = _DEEP_RESP_CACHE.get(ck)
+        if hit is None:
+            jobs = obj.get("jobs", {}) if isinstance(obj, dict) and isinstance(obj.get("jobs"), dict) else {}
+            raw = fast_cache.fast_dumps_bytes({"ok": True, "jobs": jobs, "summary": summarize_jobs(jobs)})
+            raw, gz, br = fast_cache.compress_variants(raw, min_size=512)
+            etag = f'W/"dj-{hashlib.sha1(raw).hexdigest()[:12]}"'
+            hit = _DEEP_RESP_CACHE.put(ck, (raw, gz, br, etag))
+        raw, gz, br, etag = hit
+        fast_cache.send_encoded_bytes(
+            handler, HTTPStatus.OK, "application/json; charset=utf-8", raw, gz, br,
+            etag=etag, cache_control="private, no-cache", head_only=head_only,
+        )
         return True
 
     if path in ("/midterm", "/midterm/", "/midterm.html"):
@@ -161,6 +184,8 @@ def handle_get(handler, path: str, head_only: bool, data_dir: Path, published_di
         if not fpath:
             handler.send_json(404, {"error": "midterm_not_ready"})
             return True
+        if lab_routes.try_serve_pub_accel(handler, fpath, published_dir, cache_control="private, no-cache", head_only=head_only):
+            return True
         handler.serve_file(fpath, cache_control="private, no-cache", head_only=head_only)
         return True
 
@@ -174,6 +199,8 @@ def handle_get(handler, path: str, head_only: bool, data_dir: Path, published_di
             return True
         fpath = lab_routes.resolve_private_file(data_dir, published_dir, "midterm.json", "midterm")
         if fpath:
+            if lab_routes.try_serve_pub_accel(handler, fpath, published_dir, cache_control="private, no-cache", head_only=head_only):
+                return True
             handler.serve_file(fpath, cache_control="private, no-cache", head_only=head_only)
             return True
         handler.send_json(200, {"ready": False, "progress": 0, "target_runs": 18}, cache_control="private, no-store")

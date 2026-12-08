@@ -564,3 +564,94 @@ def delete_clipping(data_dir: Path, spark_id: str) -> None:
             path.unlink()
         except Exception:
             pass
+
+
+_DEDUPE_URL_RE = re.compile(r"https?://[^\s<>\"'\]]+", re.IGNORECASE)
+_DROP_QS_EXACT = {
+    "fbclid", "gclid", "spm", "spm_id_from", "vd_source", "from", "isappinstalled",
+    "ref", "share_token", "xsec_token", "xsec_source", "share_from_user_hidden",
+    "chksm", "scene", "mpshare", "srcid", "poc_token", "sharer_shareinfo",
+    "sharer_shareinfo_first", "s", "t", "a",
+}
+
+
+def normalize_url_key(raw_url: str) -> str:
+    u = (raw_url or "").strip().rstrip(".,);")
+    if not u:
+        return ""
+    try:
+        p = urlparse(u)
+    except Exception:
+        return u.lower()
+    host = (p.netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host in ("twitter.com", "mobile.twitter.com", "mobile.x.com"):
+        host = "x.com"
+    path = re.sub(r"/+$", "", p.path or "") or "/"
+    q_pairs = urllib.parse.parse_qsl(p.query or "", keep_blank_values=False)
+    if host == "x.com" and re.search(r"/status/\d+", path, re.IGNORECASE):
+        path = path.lower()
+        q_pairs = []
+    elif host == "mp.weixin.qq.com":
+        if path.startswith("/s/") and len(path) > 3:
+            q_pairs = []
+        else:
+            q_pairs = [(k, v) for k, v in q_pairs if k in ("__biz", "mid", "idx", "sn")]
+    elif host.endswith("xiaohongshu.com") and ("/explore/" in path or "/discovery/item/" in path):
+        q_pairs = []
+    elif host.endswith("bilibili.com") and "/video/" in path:
+        q_pairs = [(k, v) for k, v in q_pairs if k == "p"]
+    else:
+        q_pairs = [(k, v) for k, v in q_pairs if not k.lower().startswith("utm_") and k.lower() not in _DROP_QS_EXACT]
+    q_pairs.sort()
+    return urllib.parse.urlunparse(("https", host, path, "", urllib.parse.urlencode(q_pairs), ""))
+
+
+def spark_dedupe_key(text: str, url: str = "") -> str:
+    explicit = (url or "").strip()
+    if explicit:
+        return "url:" + normalize_url_key(explicit)
+    m = _DEDUPE_URL_RE.search(text or "")
+    if m:
+        return "url:" + normalize_url_key(m.group(0))
+    return "txt:" + re.sub(r"\s+", " ", (text or "")).strip().lower()
+
+
+def is_raw_url_text(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return True
+    rem = _DEDUPE_URL_RE.sub("", s).strip(" -—:：|[]【】")
+    return len(rem) < 4
+
+
+def is_unparsed_link_item(item: dict | None, allow_recent_retry: bool = False) -> bool:
+    if not isinstance(item, dict):
+        return False
+    status = str(item.get("ingest_status") or "").strip().lower()
+    if status == "parsing":
+        return True
+    if status == "failed":
+        if allow_recent_retry:
+            return True
+        attempted = int(item.get("ingest_attempted_at") or 0)
+        return not attempted or (int(time.time()) - attempted) >= 60
+    if item.get("digested") is True or item.get("queued_heavy") is True:
+        return False
+    txt = str(item.get("text") or "").strip()
+    if is_raw_url_text(txt):
+        return True
+    return any(m in txt for m in ("链接已收藏，随时可用云端脚本深入拆解", "暂时未能抓到正文", "正在解析正文"))
+
+
+def make_build_prompt(bp: dict, orig_text: str) -> str:
+    mvp = "；".join(bp.get("mvp_two") or [])
+    return (
+        f"帮我做一个极简网页小原型：{bp['title']}\n"
+        f"原始想法：{orig_text}\n"
+        f"目标用户：{bp['who_pays']}\n"
+        f"最简版只做 2 件事：{mvp}\n"
+        f"注意避坑：{bp['pitfall']}\n"
+        "要求：单文件 HTML、白天亮色极简风、390px 手机优先、全中文大白话、严禁 emoji。"
+    )

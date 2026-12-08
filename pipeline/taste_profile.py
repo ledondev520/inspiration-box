@@ -300,11 +300,14 @@ def sync_from_state_and_feedback() -> dict[str, Any]:
                 "updated_at": str(info.get("updated_at") or ""),
             })
 
+    prev_snap = json.dumps({k: v for k, v in prof.items() if k != "updated_at"}, ensure_ascii=False, sort_keys=True)
     prof["dismissed_history"] = hist[-120:]
     if liked:
         prof["liked_history"] = liked[-80:]
     _rebuild_token_weights(prof)
-    save_profile(prof)
+    next_snap = json.dumps({k: v for k, v in prof.items() if k != "updated_at"}, ensure_ascii=False, sort_keys=True)
+    if next_snap != prev_snap or not TASTE_PATH.is_file():
+        save_profile(prof)
     return prof
 
 
@@ -338,9 +341,11 @@ def recent_published_entities(
     if hours <= 0:
         return {}
     ref_now = now or dt.datetime.now(TZ)
+    feed_path = MANIFEST_PATH.with_name("feed.json")
+    meta_src = feed_path if feed_path.is_file() else MANIFEST_PATH
     st_mtime = STATE_PATH.stat().st_mtime if STATE_PATH.is_file() else 0.0
-    mf_mtime = MANIFEST_PATH.stat().st_mtime if MANIFEST_PATH.is_file() else 0.0
-    cache_key = (str(STATE_PATH), st_mtime, str(MANIFEST_PATH), mf_mtime, hours) if now is None else None
+    mf_mtime = meta_src.stat().st_mtime if meta_src.is_file() else 0.0
+    cache_key = (str(STATE_PATH), st_mtime, str(meta_src), mf_mtime, hours) if now is None else None
     if cache_key is not None and _RECENT_ENT_CACHE.get("key") == cache_key:
         return _RECENT_ENT_CACHE["data"]
 
@@ -365,10 +370,10 @@ def recent_published_entities(
                         seen_rn.add(rn)
         except Exception:
             pass
-    if MANIFEST_PATH.is_file():
+    if meta_src.is_file():
         try:
-            mf = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-            eps = mf.get("episodes") if isinstance(mf, dict) else mf
+            mf = json.loads(meta_src.read_text(encoding="utf-8"))
+            eps = (mf.get("items") or mf.get("episodes")) if isinstance(mf, dict) else mf
             for ep in (eps or []):
                 if not isinstance(ep, dict):
                     continue
@@ -377,9 +382,10 @@ def recent_published_entities(
                     continue
                 ts = _parse_iso_dt(str(ep.get("published_at") or ep.get("timestamp") or ""))
                 if ts and ts >= cutoff:
+                    vis = ep.get("visual") if isinstance(ep.get("visual"), dict) else {}
                     rows.append({
                         "run_number": rn,
-                        "topic": f"{ep.get('title') or ''} {ep.get('short_title') or ''}".strip(),
+                        "topic": f"{ep.get('topic') or ep.get('title') or ''} {vis.get('short_title') or ep.get('short_title') or ''}".strip(),
                         "timestamp": ts.isoformat(timespec="seconds"),
                     })
         except Exception:

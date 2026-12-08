@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import threading
+
+DETAIL_ONLY_KEYS = (
+    "markdown", "sources", "data_table", "cost_note", "slides", "audio_clips",
+    "shorts", "images", "flow_media", "reusable_workflow", "docs_url", "note_path", "notebook",
+    "flashcards", "quiz", "pptx", "pdf", "canvas",
+)
+SLIM_VISUAL_KEYS = ("pillar", "short_title", "for_you_one", "share_hook", "freshness_badge")
 
 # Theme bridge + iframe height reporter injected into Slot D standalone prototypes.
 PROTOTYPE_BRIDGE_LIGHT = """<style data-sbox-theme-bridge="light">
@@ -140,9 +149,9 @@ def build_search_doc(item: dict) -> dict:
             ("标题", 12, title, title.lower(), re.sub(r"\s+", "", title.lower())),
             ("工具", 8, tool, tool.lower(), re.sub(r"\s+", "", tool.lower())),
             ("摘要", 5, summary, summary.lower(), re.sub(r"\s+", "", summary.lower())),
-            ("数据表", 3, dt_text, dt_text.lower(), re.sub(r"\s+", "", dt_text.lower())),
-            ("正文", 2, md_text, md_text.lower(), re.sub(r"\s+", "", md_text.lower())),
-            ("参考原文", 1, src_text, src_text.lower(), re.sub(r"\s+", "", src_text.lower())),
+            ("数据表", 3, dt_text, dt_text.lower(), ""),
+            ("正文", 2, md_text, md_text.lower(), ""),
+            ("参考原文", 1, src_text, src_text.lower(), ""),
         ],
     }
 
@@ -174,7 +183,7 @@ def search_items(search_docs: list[dict], query: str, limit: int = 36, exclude_r
         for term in terms:
             term_hit = False
             for fname, weight, raw_text, low_text, tight_text in doc["fields"]:
-                if term in low_text or term in tight_text:
+                if term in low_text or (tight_text and term in tight_text):
                     term_hit = True
                     total_score += weight
                     if weight > best_weight:
@@ -249,3 +258,242 @@ def inject_prototype_theme(html_text: str, theme: str = "light") -> str:
     else:
         out = out + "\n" + PROTOTYPE_RESIZER_JS
     return out
+
+
+def compute_detail_ver(item: dict) -> str:
+    pre = str(item.get("detail_ver") or "").strip()
+    if pre:
+        return pre[:16]
+    h = hashlib.sha1()
+    h.update(str(item.get("run_number") or 0).encode("utf-8"))
+    h.update(b"|")
+    h.update(str(item.get("timestamp") or "").encode("utf-8"))
+    h.update(b"|")
+    md = str(item.get("markdown") or "")
+    h.update(f"{len(md)}|".encode("utf-8"))
+    h.update(md[:256].encode("utf-8"))
+    for k in ("slides", "shorts", "images", "flashcards", "quiz", "canvas", "pptx", "pdf"):
+        val = item.get(k)
+        if val:
+            h.update(f"|{k}:{len(val) if hasattr(val, '__len__') else 1}".encode("utf-8"))
+    return h.hexdigest()[:12]
+
+
+def build_manifest_state(data: dict, mtime_ns: int, size: int, feed_items: dict[int, dict] | None = None, feed_ver: str = "") -> dict:
+    items = data.get("items", []) if isinstance(data.get("items"), list) else []
+    by_run: dict[int, dict] = {}
+    detail_vers: dict[int, str] = {}
+    slim_items: list[dict] = []
+    for item in items:
+        rn = int(item.get("run_number", 0) or 0)
+        by_run[rn] = item
+        f_it = feed_items.get(rn) if feed_items else None
+        slim = {k: v for k, v in item.items() if k not in DETAIL_ONLY_KEYS}
+        if isinstance(slim.get("visual"), dict):
+            vis = slim["visual"]
+            slim_vis = {k: vis[k] for k in SLIM_VISUAL_KEYS if k in vis}
+            if not slim.get("cover") and "card_stat" in vis:
+                slim_vis["card_stat"] = vis["card_stat"]
+            slim["visual"] = slim_vis
+        if isinstance(f_it, dict):
+            for fk in ("cover_thumb", "cover_lqip", "cover_w", "cover_h", "video_w", "video_h", "detail_ver"):
+                if fk in f_it and fk not in slim:
+                    slim[fk] = f_it[fk]
+        dver = compute_detail_ver(f_it if (isinstance(f_it, dict) and f_it.get("detail_ver")) else item)
+        detail_vers[rn] = dver
+        slim["detail_ver"] = dver
+        slim["has_detail"] = True
+        slim["sources_count"] = int(item.get("sources_count") if item.get("sources_count") is not None else len(item.get("sources") or ()))
+        slim["has_quiz"] = bool(item.get("has_quiz") or item.get("quiz"))
+        slim["has_flashcards"] = bool(item.get("has_flashcards") or item.get("flashcards"))
+        slim["has_canvas"] = bool(item.get("has_canvas") or item.get("canvas"))
+        slim["has_pptx"] = bool(item.get("has_pptx") or item.get("pptx"))
+        slim["has_pdf"] = bool(item.get("has_pdf") or item.get("pdf"))
+        if item.get("shorts"):
+            slim["shorts_count"] = len(item["shorts"])
+        elif item.get("shorts_count"):
+            slim["shorts_count"] = int(item["shorts_count"])
+        slim_items.append(slim)
+    manifest_ver = feed_ver or hashlib.sha1(f"{mtime_ns}:{size}:{len(items)}".encode("utf-8")).hexdigest()[:12]
+    cover_candidates = sorted(
+        ((int(it.get("run_number") or 0), str(it.get("cover_thumb") or it.get("cover") or "").strip()) for it in slim_items if (it.get("cover_thumb") or it.get("cover"))),
+        key=lambda x: -x[0],
+    )
+    return {
+        "mtime_ns": mtime_ns,
+        "size": size,
+        "manifest_ver": manifest_ver,
+        "data": data,
+        "by_run": by_run,
+        "detail_vers": detail_vers,
+        "slim_items": slim_items,
+        "cover_candidates": cover_candidates,
+        "search_docs": None,
+        "search_lock": threading.Lock(),
+    }
+
+
+def redact_guest_item(item: dict) -> dict:
+    entry = {k: v for k, v in item.items() if k not in ("note_path", "notebook", "docs_url", "feedback")}
+    if isinstance(entry.get("video"), dict):
+        v = dict(entry["video"])
+        v.pop("drive_url", None)
+        entry["video"] = v
+    if isinstance(entry.get("audio"), dict):
+        a = dict(entry["audio"])
+        a.pop("drive_url", None)
+        entry["audio"] = a
+    return entry
+
+
+def build_item_detail_dict(run_number: int, item: dict, dver: str, role: str) -> dict:
+    raw_sources = item.get("sources") or []
+    sources_stub = [{"index": i, "title": s.get("title", ""), "lazy": True} for i, s in enumerate(raw_sources) if isinstance(s, dict)]
+    flow = item.get("flow_media")
+    if role == "guest" and isinstance(flow, dict):
+        flow = dict(flow)
+        if isinstance(flow.get("video"), dict):
+            fv = dict(flow["video"])
+            fv.pop("drive_url", None)
+            flow["video"] = fv
+    return {
+        "run_number": run_number,
+        "detail_ver": dver,
+        "sources_count": len(sources_stub),
+        "markdown": item.get("markdown", ""),
+        "sources": sources_stub,
+        "data_table": item.get("data_table"),
+        "slides": item.get("slides"),
+        "audio_clips": item.get("audio_clips") or [],
+        "shorts": item.get("shorts") or [],
+        "images": item.get("images") or [],
+        "flow_media": flow,
+        "visual": item.get("visual"),
+        "flashcards": item.get("flashcards"),
+        "quiz": item.get("quiz"),
+        "pptx": item.get("pptx"),
+        "pdf": item.get("pdf"),
+        "canvas": item.get("canvas"),
+        "reusable_workflow": item.get("reusable_workflow", ""),
+        "docs_url": "" if role == "guest" else item.get("docs_url", ""),
+        "notebook": None if role == "guest" else item.get("notebook"),
+        "cost_note": "" if role == "guest" else item.get("cost_note", ""),
+    }
+
+
+SCENARIO_SPECS = [
+    ("money", "找副业怎么收钱", "把小工具和手艺变成真进账"),
+    ("ai", "用 AI 怎么省返工", "防胡编、少折腾，让工具真替你省时间"),
+    ("decision", "做决定前先算账", "别拍脑袋，把隐性成本算明白再动手"),
+    ("sport", "跑步游泳怎么练不伤", "耐力提速、动作省力和练完怎么恢复"),
+]
+
+
+def build_capsules_payload(manifest: dict, feedback_items: dict, is_guest: bool = False, hygiene=None) -> dict:
+    items = manifest.get("items") or []
+    fb_map = feedback_items or {}
+    buckets: dict[str, list[dict]] = {k: [] for k, _, _ in SCENARIO_SPECS}
+    for it in items:
+        rn = int(it.get("run_number") or 0)
+        rating = str((fb_map.get(str(rn)) or {}).get("rating") or "")
+        if rating == "dismiss":
+            continue
+        v = it.get("visual") or {}
+        pillar = str(v.get("pillar") or "ai")
+        if pillar not in buckets:
+            pillar = "ai"
+        buckets[pillar].append({**it, "_rating": rating})
+
+    capsules = []
+    for key, title, sub in SCENARIO_SPECS:
+        rows = buckets.get(key) or []
+        rows.sort(key=lambda x: (0 if x["_rating"] in ("deep", "spark") else 1, -int(x.get("run_number") or 0)))
+        cheat_sheet, checklist, clips = [], [], []
+        for it in rows:
+            v = it.get("visual") or {}
+            rn = int(it.get("run_number") or 0)
+            short_t = str(v.get("short_title") or it.get("topic") or "")
+            short_t = ((hygiene.clean_human_title(short_t) if hygiene else short_t) or short_t)[:44]
+            one = str(v.get("for_you_one") or it.get("summary") or "")
+            one = (hygiene.clean_human_excerpt(one, title=short_t, max_len=88) if hygiene else one)[:88]
+            if len(cheat_sheet) < 5:
+                cheat_sheet.append({"run_number": rn, "title": short_t, "takeaway": one, "rating": "" if is_guest else it["_rating"]})
+            for act in (v.get("for_you") or [])[:2]:
+                clean_a = (hygiene.strip_emoji_and_latex(str(act or "")) if hygiene else str(act or "")).strip()
+                if clean_a and clean_a not in checklist and len(checklist) < 5:
+                    checklist.append(clean_a[:72])
+            for cl in (it.get("audio_clips") or [])[:1]:
+                if isinstance(cl, dict) and cl.get("file") and len(clips) < 3:
+                    cl_t = str(cl.get("title") or short_t)
+                    cl_q = str(cl.get("quote") or "")
+                    clips.append({
+                        "run_number": rn, "file": cl["file"],
+                        "title": ((hygiene.strip_emoji_and_latex(cl_t) if hygiene else cl_t).strip())[:48],
+                        "quote": ((hygiene.strip_emoji_and_latex(cl_q) if hygiene else cl_q).strip())[:90],
+                        "duration_sec": int(cl.get("duration_sec") or 30),
+                    })
+        capsules.append({
+            "id": key, "title": title, "subtitle": sub, "count": len(rows),
+            "cheat_sheet": cheat_sheet, "checklist": checklist, "clips": clips,
+        })
+    return {"ok": True, "capsules": capsules}
+
+
+def build_box_payload_dict(
+    st: dict,
+    fb: dict,
+    *,
+    slim: bool,
+    role: str,
+    ver: str,
+    mv: str,
+    share_token: str,
+    rss_token: str,
+    deep_jobs: dict | None = None,
+    daily_preview: dict | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> dict:
+    manifest = st["data"]
+    fb_items = fb.get("items", {})
+    base_items = st["slim_items"] if slim else manifest.get("items", [])
+    is_guest = role == "guest"
+    out_items = []
+    for item in base_items:
+        rn_key = str(item.get("run_number"))
+        fb_entry = fb_items.get(rn_key, {"rating": "", "note": "", "updated_at": ""})
+        if is_guest:
+            if fb_entry.get("rating") == "dismiss":
+                continue
+            out_items.append(redact_guest_item(item))
+        else:
+            entry = dict(item)
+            entry["feedback"] = fb_entry
+            out_items.append(entry)
+    total_items = len(out_items)
+    if limit is not None and limit > 0:
+        off = max(0, offset)
+        out_items = out_items[off : off + limit]
+    meta = dict(manifest.get("meta", {}))
+    if is_guest:
+        meta.pop("master_notebook", None)
+        meta["progress"] = total_items
+    payload: dict = {
+        "role": role,
+        "version": ver,
+        "manifest_ver": mv,
+        "share_enabled": bool(share_token) if not is_guest else False,
+        "rss_enabled": bool(rss_token) if not is_guest else bool(rss_token and share_token),
+        "meta": meta,
+        "items": out_items,
+    }
+    if limit is not None and limit > 0:
+        payload["total_items"] = total_items
+        payload["offset"] = max(0, offset)
+        payload["has_more"] = (max(0, offset) + len(out_items)) < total_items
+    if not is_guest:
+        payload["feedback_summary"] = summarize_feedback(manifest, fb)
+        payload["deep_jobs"] = deep_jobs if deep_jobs is not None else {}
+        if daily_preview is not None:
+            payload["daily_preview"] = daily_preview
+    return payload

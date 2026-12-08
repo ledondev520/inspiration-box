@@ -7,6 +7,13 @@
   <meta name="theme-color" content="#f6f6f3">
   <title>GPU 算力实验室</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <script>
+    (function(){
+      try {
+        window.__labBoot = fetch("api/gpu-lab", { credentials: "same-origin" }).catch(function(){ return null; });
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="gpu-lab.css">
 </head>
 <body class="lab-page">
@@ -58,9 +65,9 @@
     <div id="lab-lb-cap" class="lab-lb-cap"></div>
   </div>
 
-  <script src="gpu-lab.js"></script>
-  <script src="gpu-lab-w3.js"></script>
-  <script src="gpu-lab-w4.js"></script>
-  <script src="gpu-lab-page.js"></script>
+  <script src="gpu-lab.js" defer></script>
+  <script src="gpu-lab-w3.js" defer></script>
+  <script src="gpu-lab-w4.js" defer></script>
+  <script src="gpu-lab-page.js" defer></script>
 </body>
 </html>

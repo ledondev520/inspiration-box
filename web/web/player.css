@@ -36,9 +36,12 @@ body.has-mini-player .toast { bottom: calc(140px + env(safe-area-inset-bottom));
 }
 .mp-prog-fill {
   height: 100%;
-  width: 0%;
+  width: 100%;
   background: var(--accent);
-  transition: width 0.15s linear;
+  transform: scaleX(0);
+  transform-origin: left center;
+  will-change: transform;
+  transition: transform 0.14s linear;
 }
 .mp-row {
   display: flex;

@@ -180,6 +180,7 @@
     svgEl.style.top = (minY - 200) + "px";
     svgEl.setAttribute("viewBox", `${minX - 200} ${minY - 200} ${vbW} ${vbH}`);
 
+    const edgeFrag = document.createDocumentFragment();
     edges.forEach((e) => {
       const from = nodeMap[e.fromNode];
       const to = nodeMap[e.toNode];
@@ -194,10 +195,12 @@
       path.setAttribute("fill", "none");
       path.setAttribute("stroke", "rgba(113, 113, 122, 0.45)");
       path.setAttribute("stroke-width", "2.2");
-      svgEl.appendChild(path);
+      edgeFrag.appendChild(path);
     });
+    svgEl.appendChild(edgeFrag);
     world.appendChild(svgEl);
 
+    const nodeFrag = document.createDocumentFragment();
     nodes.forEach((n) => {
       const el = document.createElement("div");
       el.className = "canvas-node" + colorClass(n);
@@ -206,8 +209,9 @@
       el.style.width = (Number(n.width) || 280) + "px";
       el.style.minHeight = (Number(n.height) || 80) + "px";
       el.innerHTML = formatNodeHtml(rawLabel(n), false);
-      world.appendChild(el);
+      nodeFrag.appendChild(el);
     });
+    world.appendChild(nodeFrag);
 
     stage.appendChild(world);
     const hint = document.createElement("div");
@@ -216,7 +220,9 @@
     stage.appendChild(hint);
 
     const state = { x: 0, y: 0, scale: 0.5, fitted: false };
-    const apply = () => { world.style.transform = `translate(${state.x}px, ${state.y}px) scale(${state.scale})`; };
+    let applyRaf = 0;
+    const applyNow = () => { applyRaf = 0; world.style.transform = `translate3d(${state.x}px, ${state.y}px, 0) scale(${state.scale})`; };
+    const apply = () => { if (!applyRaf) applyRaf = requestAnimationFrame(applyNow); };
 
     function fit() {
       const rect = stage.getBoundingClientRect();

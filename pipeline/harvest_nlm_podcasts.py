@@ -15,6 +15,7 @@ Why:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -206,6 +207,65 @@ def harvest_completed_audio(run_num: int, nb_id: str, aid: str, title: str, prev
         tmp_mp3.unlink(missing_ok=True)
 
 
+def _load_candidate_items() -> tuple[list[dict[str, Any]], bool]:
+    """Prefer lightweight feed.json (~50 KB) over monolithic manifest.json (~1.8 MB)."""
+    feed_path = MANIFEST_PATH.with_name("feed.json")
+    use_feed = False
+    if feed_path.is_file():
+        if not MANIFEST_PATH.is_file():
+            use_feed = True
+        else:
+            try:
+                use_feed = feed_path.stat().st_mtime_ns >= MANIFEST_PATH.stat().st_mtime_ns
+            except Exception:
+                use_feed = False
+    src = feed_path if use_feed else MANIFEST_PATH
+    if not src.is_file():
+        return [], False
+    mf = json.loads(src.read_text(encoding="utf-8"))
+    items = sorted((mf.get("items") or []), key=lambda x: int(x.get("run_number") or 0), reverse=True)
+    return items, True
+
+
+def _resolve_notebook_id(it: dict[str, Any], rn: int, manifest_by_run: dict[str, Any]) -> str:
+    nb = it.get("notebook")
+    if isinstance(nb, dict) and nb.get("id"):
+        return str(nb["id"])
+    detail_path = MANIFEST_PATH.parent / "items" / f"r{rn:02d}.json"
+    if detail_path.is_file():
+        try:
+            d = json.loads(detail_path.read_text(encoding="utf-8"))
+            dnb = d.get("notebook") if isinstance(d, dict) else None
+            if isinstance(dnb, dict) and dnb.get("id"):
+                return str(dnb["id"])
+        except Exception:
+            pass
+    if "items_map" not in manifest_by_run:
+        imap: dict[int, dict[str, Any]] = {}
+        if MANIFEST_PATH.is_file():
+            try:
+                mf = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+                for row in (mf.get("items") or []):
+                    if isinstance(row, dict) and row.get("run_number"):
+                        imap[int(row["run_number"])] = row
+            except Exception:
+                pass
+        manifest_by_run["items_map"] = imap
+    m_it = manifest_by_run["items_map"].get(rn) or {}
+    mnb = m_it.get("notebook")
+    return str(mnb.get("id") or "") if isinstance(mnb, dict) else ""
+
+
+def _probe_candidate(rn: int, nb_id: str) -> tuple[int, str, str, str]:
+    used_prof = ""
+    rc, out, err = run_cmd(_nlm_cmd(["artifact", "list", "-n", nb_id, "--json"]), timeout=35)
+    if rc != 0 and LEGACY_PROFILE:
+        rc2, out2, err2 = run_cmd(_nlm_cmd(["artifact", "list", "-n", nb_id, "--json"], LEGACY_PROFILE), timeout=35)
+        if rc2 == 0:
+            rc, out, err, used_prof = rc2, out2, err2, LEGACY_PROFILE
+    return rc, out, err, used_prof
+
+
 def run_harvest(
     *,
     lookback: int = 35,
@@ -214,10 +274,9 @@ def run_harvest(
     republish: bool = True,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    if not MANIFEST_PATH.is_file():
+    items, found = _load_candidate_items()
+    if not found:
         return {"ok": False, "error": f"manifest missing: {MANIFEST_PATH}"}
-    mf = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    items = sorted((mf.get("items") or []), key=lambda x: int(x.get("run_number") or 0), reverse=True)
     if only_runs:
         candidates = [it for it in items if int(it.get("run_number") or 0) in only_runs]
     else:
@@ -229,19 +288,25 @@ def run_harvest(
     missing_pool: list[tuple[int, str, str]] = []
     errors: list[dict[str, Any]] = []
 
+    manifest_cache: dict[str, Any] = {}
+    probe_targets: list[tuple[dict[str, Any], int, str, int]] = []
     for it in candidates:
         rn = int(it.get("run_number") or 0)
-        nb = it.get("notebook")
-        nb_id = str(nb.get("id") or "") if isinstance(nb, dict) else ""
+        nb_id = _resolve_notebook_id(it, rn, manifest_cache)
         if not nb_id:
             continue
         prev_dur = int((it.get("audio") or {}).get("duration_sec") or 0) if isinstance(it.get("audio"), dict) else 0
-        used_prof = ""
-        rc, out, err = run_cmd(_nlm_cmd(["artifact", "list", "-n", nb_id, "--json"]), timeout=35)
-        if rc != 0 and LEGACY_PROFILE:
-            rc2, out2, err2 = run_cmd(_nlm_cmd(["artifact", "list", "-n", nb_id, "--json"], LEGACY_PROFILE), timeout=35)
-            if rc2 == 0:
-                rc, out, err, used_prof = rc2, out2, err2, LEGACY_PROFILE
+        probe_targets.append((it, rn, nb_id, prev_dur))
+
+    probe_results: list[tuple[int, str, str, str]] = []
+    if len(probe_targets) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(probe_targets))) as pool:
+            futs = [pool.submit(_probe_candidate, rn, nb_id) for _, rn, nb_id, _ in probe_targets]
+            probe_results = [f.result() for f in futs]
+    else:
+        probe_results = [_probe_candidate(rn, nb_id) for _, rn, nb_id, _ in probe_targets]
+
+    for (it, rn, nb_id, prev_dur), (rc, out, err, used_prof) in zip(probe_targets, probe_results):
         if rc != 0:
             errors.append({"run": rn, "error": (err or out or f"rc={rc}")[:160]})
             continue
@@ -324,6 +389,13 @@ def run_harvest(
 
 
 def main() -> int:
+    try:
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        import publish_precompute  # type: ignore
+        publish_precompute.lower_process_priority()
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(description="Harvest completed NotebookLM podcasts and gently backfill missing ones.")
     ap.add_argument("--lookback", type=int, default=35, help="Scan latest N episodes (default: 35)")
     ap.add_argument("--runs", default="", help="Optional comma-separated run numbers (e.g. 76,92,94,96,103)")

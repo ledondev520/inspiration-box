@@ -25,7 +25,19 @@
       } catch (e) {}
       try {
         if (!/(?:^|[#&])(?:share|s)=/.test(location.hash || "")) {
-          window.__sboxBoot = fetch("api/box", { credentials: "same-origin" }).catch(function(){ return null; });
+          var bUrl = "api/box";
+          try {
+            var bRaw = localStorage.getItem("sbox_boot_v2");
+            if (bRaw) {
+              var bObj = JSON.parse(bRaw);
+              if (bObj && bObj.idb_ok && bObj.version) {
+                bUrl += "?since_ver=" + encodeURIComponent(bObj.version);
+                if (bObj.manifest_ver) bUrl += "&since_manifest=" + encodeURIComponent(bObj.manifest_ver);
+              }
+            }
+          } catch (_) {}
+          window.__sboxBootUrl = bUrl;
+          window.__sboxBoot = fetch(bUrl, { credentials: "same-origin" }).catch(function(){ return null; });
         }
       } catch (e) {}
     })();
@@ -199,6 +211,8 @@
     <button id="toast-undo" type="button" class="toast-undo hidden">撤销</button>
   </div>
 
+  <script src="cache-store.js"></script>
+  <script src="prefetch.js"></script>
   <script src="charts.js"></script>
   <script src="canvas-viewer.js"></script>
   <script src="study.js"></script>

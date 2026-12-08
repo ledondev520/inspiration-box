@@ -2,7 +2,10 @@
 (function () {
   const esc = (v) => String(v || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const cleanMd = (v) => String(v || "").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").trim();
-  const mediaUrl = (f) => `media/${encodeURIComponent(String(f || "").replace(/^media\//, ""))}`;
+  const mediaUrl = (f) => {
+    const clean = String(f || "").trim().replace(/^\/+/, "").replace(/^media\//, "");
+    return clean ? "media/" + clean.split("/").filter(Boolean).map(encodeURIComponent).join("/") : "";
+  };
 
   function resolvePublishedImg(rawFile, label, lab) {
     const raw = String(rawFile || "");
@@ -62,7 +65,7 @@
           s.clarity != null && `清晰 ${Number(s.clarity).toFixed(1)}`,
         ].filter(Boolean).join(" · ");
         return `<div class="vlm-row">
-          ${src ? `<img class="vlm-thumb" src="${esc(src)}" alt="${esc(s.title || "")}" loading="lazy" data-lb="${esc(src)}" data-cap="${esc(s.title || "")}">` : ""}
+          ${src ? `<img class="vlm-thumb" src="${esc(src)}" alt="${esc(s.title || "")}" loading="lazy" decoding="async" data-lb="${esc(src)}" data-cap="${esc(s.title || "")}">` : ""}
           <div class="vlm-info">
             <div class="vlm-top"><span class="vlm-name">#${idx + 1} ${esc(s.title || s.file || "视觉样张")}</span><span class="lab-pill lab-mono">${s.overall_score != null ? Number(s.overall_score).toFixed(1) : "-"}</span></div>
             ${metrics ? `<div class="vlm-sub lab-mono">${esc(metrics)}</div>` : ""}
@@ -96,7 +99,7 @@
         const runTag = s.run_number ? `第 ${s.run_number} 期` : "高光";
         const dur = s.duration_sec ? `${Math.round(Number(s.duration_sec))}s` : "";
         const stageHtml = posterUrl
-          ? `<button type="button" class="short-stage" data-play-short="${esc(videoUrl)}" data-poster="${esc(posterUrl)}" aria-label="播放 ${esc(s.title || "高光短片")}"><img class="short-poster" src="${esc(posterUrl)}" alt="${esc(s.title || "竖屏短片")}" loading="lazy"><span class="short-play-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><polygon points="8 5 19 12 8 19 8 5"/></svg></span></button>`
+          ? `<button type="button" class="short-stage" data-play-short="${esc(videoUrl)}" data-poster="${esc(posterUrl)}" aria-label="播放 ${esc(s.title || "高光短片")}"><img class="short-poster" src="${esc(posterUrl)}" alt="${esc(s.title || "竖屏短片")}" loading="lazy" decoding="async"><span class="short-play-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><polygon points="8 5 19 12 8 19 8 5"/></svg></span></button>`
           : `<video class="short-video" controls playsinline preload="none" src="${esc(videoUrl)}"></video>`;
         return `<div class="short-card">${stageHtml}<div class="short-meta"><div class="short-head"><span class="lab-pill lab-mono">${esc(runTag)}</span>${dur ? `<span class="lab-pill soft lab-mono">${esc(dur)}</span>` : ""}</div><div class="short-title">${esc(s.title || "竖屏高光")}</div></div></div>`;
       }).join("");
@@ -151,7 +154,7 @@
       const pubFile = resolvePublishedImg(c.file, c.label, lab);
       const src = pubFile ? mediaUrl(pubFile) : "";
       return `<div class="vlm-row">
-        ${src ? `<img class="vlm-thumb" src="${esc(src)}" alt="${esc(c.label || "")}" loading="lazy" data-lb="${esc(src)}" data-cap="${esc(c.label || c.reason || "")}">` : ""}
+        ${src ? `<img class="vlm-thumb" src="${esc(src)}" alt="${esc(c.label || "")}" loading="lazy" decoding="async" data-lb="${esc(src)}" data-cap="${esc(c.label || c.reason || "")}">` : ""}
         <div class="vlm-info">
           <div class="vlm-top"><span class="vlm-name">#${idx + 1} ${esc(c.label || c.file || "候选样本")}</span><span class="lab-pill soft">高分</span></div>
           ${c.reason ? `<div class="lab-sub">${esc(c.reason)}</div>` : ""}

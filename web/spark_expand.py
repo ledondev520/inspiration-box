@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+import box_helpers
+import fast_cache
 import link_parser
 import rag_routes
 
@@ -25,19 +27,18 @@ INGEST_LOCK = threading.Lock()
 _PREWARM_LOCK = threading.Lock()
 _PREWARM_ACTIVE: set[tuple[str, int, str, bool]] = set()
 _CHALLENGE_ANGLES = ("devil", "flip10x", "bet30m")
-_CAPSULES_CACHE: dict[tuple, tuple[dict, str]] = {}
+_CAPSULES_ENC_CACHE = fast_cache.EncodedRespCache(max_entries=12)
+_SPARK_POOLS_LOCK = threading.Lock()
 _SPARK_POOLS_CACHE: tuple[tuple, dict] | None = None
-_DAILY_DECK_CACHE: dict[tuple, tuple[dict, str]] = {}
+_DAILY_LOCK = threading.Lock()
+_DAILY_DECK_CACHE: dict[tuple, tuple[dict, bytes, bytes, bytes, str]] = {}
+_HOT_DAILY_PREVIEW: dict[tuple[str, str], dict] = {}
+_DAILY_SF = fast_cache.SingleFlight()
 MAX_FETCH_BYTES = link_parser.MAX_FETCH_BYTES
 MAX_QUEUE = 120
 _STALE_PARSING_SEC = 45
 
-SCENARIO_SPECS = [
-    ("money", "找副业怎么收钱", "把小工具和手艺变成真进账"),
-    ("ai", "用 AI 怎么省返工", "防胡编、少折腾，让工具真替你省时间"),
-    ("decision", "做决定前先算账", "别拍脑袋，把隐性成本算明白再动手"),
-    ("sport", "跑步游泳怎么练不伤", "耐力提速、动作省力和练完怎么恢复"),
-]
+SCENARIO_SPECS = box_helpers.SCENARIO_SPECS
 
 
 def _queue_path(data_dir: Path) -> Path:
@@ -123,16 +124,7 @@ def build_blueprint(spark_mod, data_dir: Path, published_dir: Path, text: str, t
     return bp
 
 
-def _make_build_prompt(bp: dict, orig_text: str) -> str:
-    mvp = "；".join(bp.get("mvp_two") or [])
-    return (
-        f"帮我做一个极简网页小原型：{bp['title']}\n"
-        f"原始想法：{orig_text}\n"
-        f"目标用户：{bp['who_pays']}\n"
-        f"最简版只做 2 件事：{mvp}\n"
-        f"注意避坑：{bp['pitfall']}\n"
-        "要求：单文件 HTML、白天亮色极简风、390px 手机优先、全中文大白话、严禁 emoji。"
-    )
+_make_build_prompt = link_parser.make_build_prompt
 
 
 def _attach_blueprint_to_spark(spark_mod, data_dir: Path, spark_id: str, bp: dict) -> None:
@@ -212,39 +204,19 @@ def grow_spark_clues(spark_mod, data_dir: Path, published_dir: Path, manifest: d
     return {"ok": True, "item": updated_item, "new_clues_found": total_new, "items": items if not spark_id else None}
 
 
-def _is_raw_url_text(text: str) -> bool:
-    s = (text or "").strip()
-    if not s:
-        return True
-    rem = re.sub(r"https?://[^\s<>\"'\]]+", "", s, flags=re.IGNORECASE).strip(" -—:：|[]【】")
-    return len(rem) < 4
-
-
-def _is_unparsed_link_item(item: dict | None, allow_recent_retry: bool = False) -> bool:
-    if not isinstance(item, dict):
-        return False
-    status = str(item.get("ingest_status") or "").strip().lower()
-    if status == "parsing":
-        return True
-    if status == "failed":
-        if allow_recent_retry:
-            return True
-        attempted = int(item.get("ingest_attempted_at") or 0)
-        return not attempted or (int(time.time()) - attempted) >= 60
-    if item.get("digested") is True or item.get("queued_heavy") is True:
-        return False
-    txt = str(item.get("text") or "").strip()
-    if _is_raw_url_text(txt):
-        return True
-    return any(m in txt for m in ("链接已收藏，随时可用云端脚本深入拆解", "暂时未能抓到正文", "正在解析正文"))
+_is_raw_url_text = link_parser.is_raw_url_text
+_is_unparsed_link_item = link_parser.is_unparsed_link_item
 
 
 def recover_stale_parsing(spark_mod, data_dir: Path, max_age_sec: int = _STALE_PARSING_SEC) -> list[dict]:
+    fast_items = spark_mod.read_sparks(data_dir)
+    if not any(isinstance(it, dict) and it.get("ingest_status") == "parsing" for it in fast_items):
+        return fast_items
     now_ts = int(time.time())
     changed = False
     with spark_mod.SPARK_LOCK:
         store = spark_mod._read_json(spark_mod._sparks_path(data_dir), {"items": []})
-        items = store.get("items") if isinstance(store.get("items"), list) else []
+        items = list(store.get("items")) if isinstance(store.get("items"), list) else []
         for it in items:
             if not isinstance(it, dict) or it.get("ingest_status") != "parsing":
                 continue
@@ -259,7 +231,7 @@ def recover_stale_parsing(spark_mod, data_dir: Path, max_age_sec: int = _STALE_P
                 spark_mod._sparks_path(data_dir),
                 {"updated_at": dt.datetime.now(TZ_CST).isoformat(timespec="seconds"), "items": items},
             )
-        return list(items)
+        return items
 
 
 def _find_spark_by_id(spark_mod, data_dir: Path, spark_id: str) -> tuple[dict | None, int]:
@@ -596,21 +568,19 @@ def ingest_link_quick(
 
 
 def get_spark_pools(spark_mod, idx: dict) -> dict:
-    """Precompute noise-filtered parent doc index pools once per RAG index version (200x faster collide/daily)."""
+    """Return prebuilt noise-free doc pools from rag_store in O(1) (fallback builds once per RAG index)."""
     global _SPARK_POOLS_CACHE
+    prebuilt = idx.get("spark_pools")
+    if isinstance(prebuilt, dict) and "cand_35_idxs" in prebuilt:
+        return prebuilt
     docs = idx.get("docs") or []
     sig = (idx.get("sig") or (), len(docs), id(docs))
-    cached = _SPARK_POOLS_CACHE
-    if cached and cached[0] == sig:
-        return cached[1]
+    with _SPARK_POOLS_LOCK:
+        cached = _SPARK_POOLS_CACHE
+        if cached and cached[0] == sig:
+            return cached[1]
     noise_set: set[int] = set()
-    top_folders: list[str] = []
-    parent_idxs: list[int] = []
-    box_note_idxs: list[int] = []
-    crossmedia_idxs: list[int] = []
-    valid_idxs: list[int] = []
-    cand_35_idxs: list[int] = []
-    cand_30_idxs: list[int] = []
+    top_folders, parent_idxs, box_note_idxs, crossmedia_idxs, valid_idxs, cand_35_idxs, cand_30_idxs = [], [], [], [], [], [], []
     for i, d in enumerate(docs):
         top_folders.append(spark_mod._top_folder(d))
         if spark_mod._is_noise_doc(d):
@@ -635,11 +605,20 @@ def get_spark_pools(spark_mod, idx: dict) -> dict:
         "box_note_idxs": box_note_idxs, "crossmedia_idxs": crossmedia_idxs,
         "valid_idxs": valid_idxs, "cand_35_idxs": cand_35_idxs, "cand_30_idxs": cand_30_idxs,
     }
-    _SPARK_POOLS_CACHE = (sig, pools)
+    with _SPARK_POOLS_LOCK:
+        _SPARK_POOLS_CACHE = (sig, pools)
     return pools
 
 
-def build_daily_deck_cached(spark_mod, data_dir: Path, published_dir: Path, manifest: dict, feedback_items: dict, refresh: int = 0) -> tuple[dict, str]:
+def get_hot_daily_preview(data_dir: Path) -> dict | None:
+    """Return already-warm today's daily deck preview with zero I/O or RAG build (safe to embed in /api/box)."""
+    today_str = dt.datetime.now(TZ_CST).strftime("%Y-%m-%d")
+    with _DAILY_LOCK:
+        hit = _HOT_DAILY_PREVIEW.get((str(data_dir), today_str))
+        return dict(hit) if hit is not None else None
+
+
+def _build_daily_entry(spark_mod, data_dir: Path, published_dir: Path, manifest: dict, feedback_items: dict, refresh: int = 0) -> tuple[dict, bytes, bytes, bytes, str]:
     import random as _rand
     today_str = dt.datetime.now(TZ_CST).strftime("%Y-%m-%d")
     idx = rag_routes._get_index(data_dir, published_dir)
@@ -648,105 +627,79 @@ def build_daily_deck_cached(spark_mod, data_dir: Path, published_dir: Path, mani
     sp_sig = (sp_p.stat().st_mtime_ns, sp_p.stat().st_size) if sp_p.is_file() else (0, 0)
     man_meta = manifest.get("meta") if isinstance(manifest.get("meta"), dict) else {}
     man_sig = (str(man_meta.get("updated_at") or ""), len(manifest.get("items") or ()))
-    fb_sig = hashlib.sha1(json.dumps(feedback_items or {}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+    fb_p = data_dir / "feedback.json"
+    fb_sig = (fb_p.stat().st_mtime_ns, fb_p.stat().st_size) if fb_p.is_file() else (len(feedback_items or {}), 0)
     ck = (str(data_dir), today_str, refresh, idx.get("sig") if idx else (), man_sig, sm_sig, sp_sig, fb_sig)
-    hit = _DAILY_DECK_CACHE.get(ck)
-    if hit is not None:
-        return hit
+    with _DAILY_LOCK:
+        hit = _DAILY_DECK_CACHE.get(ck)
+        if hit is not None:
+            return hit
 
-    day_seed = int(hashlib.sha1(f"{today_str}:{refresh}".encode("utf-8")).hexdigest()[:8], 16)
-    items = sorted(manifest.get("items") or [], key=lambda x: int(x.get("run_number") or 0), reverse=True)
-    latest = spark_mod._manifest_card(items[0]) if items else None
-    collision = spark_mod.pick_collision(data_dir, published_dir, manifest, feedback_items, mode="serendipity", seed=day_seed)
+    def _compute() -> tuple[dict, bytes, bytes, bytes, str]:
+        day_seed = int(hashlib.sha1(f"{today_str}:{refresh}".encode("utf-8")).hexdigest()[:8], 16)
+        items = sorted(manifest.get("items") or [], key=lambda x: int(x.get("run_number") or 0), reverse=True)
+        latest = spark_mod._manifest_card(items[0]) if items else None
+        collision = spark_mod.pick_collision(data_dir, published_dir, manifest, feedback_items, mode="serendipity", seed=day_seed)
 
-    island_card = None
-    if islands:
-        rng = _rand.Random(day_seed ^ 0x5A5A)
-        pick = rng.choice(islands[: min(24, len(islands))])
-        raw_t = str(pick.get("title") or "")
-        clean_t = (_hygiene.clean_human_title(raw_t, str(pick.get("path") or "")) if _hygiene else raw_t) or raw_t
-        raw_nt = str(pick.get("nearest_title") or "")
-        clean_nt = (_hygiene.clean_human_title(raw_nt) if (_hygiene and raw_nt and not _hygiene.is_backend_noise(raw_nt)[0]) else "") if raw_nt else ""
-        raw_snip = str(pick.get("summary") or pick.get("excerpt") or "")
-        clean_snip = _hygiene.clean_human_excerpt(raw_snip, title=clean_t, max_len=150) if (_hygiene and raw_snip) else raw_snip
-        island_card = {
-            "id": str(pick.get("id") or f"island-{day_seed}"),
-            "title": clean_t[:90],
-            "folder": str(pick.get("top_folder") or pick.get("folder") or "老笔记")[:40],
-            "density": round(float(pick.get("density") or 0.0), 2),
-            "nearest_title": clean_nt[:80],
-            "snippet": (clean_snip or f"压箱底很久的老笔记，拿来和《{clean_nt or '最近新看的内容'}》凑一块聊聊。")[:150],
+        island_card = None
+        if islands:
+            rng = _rand.Random(day_seed ^ 0x5A5A)
+            pick = rng.choice(islands[: min(24, len(islands))])
+            raw_t = str(pick.get("title") or "")
+            clean_t = (_hygiene.clean_human_title(raw_t, str(pick.get("path") or "")) if _hygiene else raw_t) or raw_t
+            raw_nt = str(pick.get("nearest_title") or "")
+            clean_nt = (_hygiene.clean_human_title(raw_nt) if (_hygiene and raw_nt and not _hygiene.is_backend_noise(raw_nt)[0]) else "") if raw_nt else ""
+            raw_snip = str(pick.get("summary") or pick.get("excerpt") or "")
+            clean_snip = _hygiene.clean_human_excerpt(raw_snip, title=clean_t, max_len=150) if (_hygiene and raw_snip) else raw_snip
+            island_card = {
+                "id": str(pick.get("id") or f"island-{day_seed}"),
+                "title": clean_t[:90],
+                "folder": str(pick.get("top_folder") or pick.get("folder") or "老笔记")[:40],
+                "density": round(float(pick.get("density") or 0.0), 2),
+                "nearest_title": clean_nt[:80],
+                "snippet": (clean_snip or f"压箱底很久的老笔记，拿来和《{clean_nt or '最近新看的内容'}》凑一块聊聊。")[:150],
+            }
+
+        payload = {
+            "ok": True, "date": today_str, "refresh": refresh, "latest": latest,
+            "collision": collision if collision.get("ok") else None, "island": island_card,
+            "inbox_count": len(spark_mod.read_sparks(data_dir)),
+            "llm_enabled": rag_routes._llm_config() is not None,
         }
+        raw_b = fast_cache.fast_dumps_bytes(payload)
+        raw_b, gz_b, br_b = fast_cache.compress_variants(raw_b, min_size=512)
+        etag = f'W/"daily-{hashlib.sha1(repr(ck).encode("utf-8")).hexdigest()[:14]}"'
+        entry = (payload, raw_b, gz_b, br_b, etag)
+        with _DAILY_LOCK:
+            if len(_DAILY_DECK_CACHE) > 24:
+                _DAILY_DECK_CACHE.clear()
+            _DAILY_DECK_CACHE[ck] = entry
+            if refresh == 0:
+                if len(_HOT_DAILY_PREVIEW) > 8:
+                    _HOT_DAILY_PREVIEW.clear()
+                _HOT_DAILY_PREVIEW[(str(data_dir), today_str)] = {
+                    "date": today_str,
+                    "collision": payload["collision"],
+                    "island": island_card,
+                    "inbox_count": payload["inbox_count"],
+                }
+        return entry
 
-    payload = {
-        "ok": True, "date": today_str, "refresh": refresh, "latest": latest,
-        "collision": collision if collision.get("ok") else None, "island": island_card,
-        "inbox_count": len(spark_mod.read_sparks(data_dir)),
-        "llm_enabled": rag_routes._llm_config() is not None,
-    }
-    etag = f'W/"daily-{hashlib.sha1(repr(ck).encode("utf-8")).hexdigest()[:14]}"'
-    if len(_DAILY_DECK_CACHE) > 24:
-        _DAILY_DECK_CACHE.clear()
-    _DAILY_DECK_CACHE[ck] = (payload, etag)
+    return _DAILY_SF.do(ck, _compute)
+
+
+def build_daily_deck_cached(spark_mod, data_dir: Path, published_dir: Path, manifest: dict, feedback_items: dict, refresh: int = 0) -> tuple[dict, str]:
+    payload, _, _, _, etag = _build_daily_entry(spark_mod, data_dir, published_dir, manifest, feedback_items, refresh=refresh)
     return payload, etag
 
 
-def build_capsules(manifest: dict, feedback_items: dict, is_guest: bool = False) -> dict:
-    items = manifest.get("items") or []
-    fb_map = feedback_items or {}
-    buckets: dict[str, list[dict]] = {k: [] for k, _, _ in SCENARIO_SPECS}
-    for it in items:
-        rn = int(it.get("run_number") or 0)
-        rating = str((fb_map.get(str(rn)) or {}).get("rating") or "")
-        if rating == "dismiss":
-            continue
-        v = it.get("visual") or {}
-        pillar = str(v.get("pillar") or "ai")
-        if pillar not in buckets:
-            pillar = "ai"
-        buckets[pillar].append({**it, "_rating": rating})
+def build_daily_deck_encoded(spark_mod, data_dir: Path, published_dir: Path, manifest: dict, feedback_items: dict, refresh: int = 0) -> tuple[bytes, bytes, bytes, str]:
+    _, raw_b, gz_b, br_b, etag = _build_daily_entry(spark_mod, data_dir, published_dir, manifest, feedback_items, refresh=refresh)
+    return raw_b, gz_b, br_b, etag
 
-    capsules = []
-    for key, title, sub in SCENARIO_SPECS:
-        rows = buckets.get(key) or []
-        rows.sort(key=lambda x: (0 if x["_rating"] in ("deep", "spark") else 1, -int(x.get("run_number") or 0)))
-        cheat_sheet = []
-        checklist: list[str] = []
-        clips: list[dict] = []
-        for it in rows:
-            v = it.get("visual") or {}
-            rn = int(it.get("run_number") or 0)
-            short_t = str(v.get("short_title") or it.get("topic") or "")
-            short_t = ((_hygiene.clean_human_title(short_t) if _hygiene else short_t) or short_t)[:44]
-            one = str(v.get("for_you_one") or it.get("summary") or "")
-            one = (_hygiene.clean_human_excerpt(one, title=short_t, max_len=88) if _hygiene else one)[:88]
-            if len(cheat_sheet) < 5:
-                cheat_sheet.append({"run_number": rn, "title": short_t, "takeaway": one, "rating": "" if is_guest else it["_rating"]})
-            for act in (v.get("for_you") or [])[:2]:
-                clean_a = (_hygiene.strip_emoji_and_latex(str(act or "")) if _hygiene else str(act or "")).strip()
-                if clean_a and clean_a not in checklist and len(checklist) < 5:
-                    checklist.append(clean_a[:72])
-            for cl in (it.get("audio_clips") or [])[:1]:
-                if isinstance(cl, dict) and cl.get("file") and len(clips) < 3:
-                    cl_t = str(cl.get("title") or short_t)
-                    cl_q = str(cl.get("quote") or "")
-                    clips.append({
-                        "run_number": rn,
-                        "file": cl["file"],
-                        "title": ((_hygiene.strip_emoji_and_latex(cl_t) if _hygiene else cl_t).strip())[:48],
-                        "quote": ((_hygiene.strip_emoji_and_latex(cl_q) if _hygiene else cl_q).strip())[:90],
-                        "duration_sec": int(cl.get("duration_sec") or 30),
-                    })
-        capsules.append({
-            "id": key,
-            "title": title,
-            "subtitle": sub,
-            "count": len(rows),
-            "cheat_sheet": cheat_sheet,
-            "checklist": checklist,
-            "clips": clips,
-        })
-    return {"ok": True, "capsules": capsules}
+
+def build_capsules(manifest: dict, feedback_items: dict, is_guest: bool = False) -> dict:
+    return box_helpers.build_capsules_payload(manifest, feedback_items, is_guest=is_guest, hygiene=_hygiene)
 
 
 def handle_get(spark_mod, handler, path: str, data_dir: Path, load_manifest_fn, read_feedback_fn, sync_token: str = "", qs: dict | None = None) -> bool:
@@ -787,18 +740,21 @@ def handle_get(spark_mod, handler, path: str, data_dir: Path, load_manifest_fn, 
     fb_items = (read_feedback_fn() or {}).get("items", {})
     is_guest = role == "guest"
     man_meta = manifest.get("meta") if isinstance(manifest.get("meta"), dict) else {}
-    fb_h = hashlib.sha1(json.dumps(fb_items, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:12]
-    ck = (str(data_dir), is_guest, str(man_meta.get("updated_at") or ""), len(manifest.get("items") or ()), fb_h)
-    hit = _CAPSULES_CACHE.get(ck)
+    fb_p = data_dir / "feedback.json"
+    fb_sig = (fb_p.stat().st_mtime_ns, fb_p.stat().st_size) if fb_p.is_file() else (len(fb_items), 0)
+    ck = (str(data_dir), is_guest, str(man_meta.get("updated_at") or ""), len(manifest.get("items") or ()), fb_sig)
+    hit = _CAPSULES_ENC_CACHE.get(ck)
     if hit is None:
         payload = build_capsules(manifest, fb_items, is_guest=is_guest)
+        raw_b = fast_cache.fast_dumps_bytes(payload)
+        raw_b, gz_b, br_b = fast_cache.compress_variants(raw_b, min_size=512)
         etag = f'W/"caps-{hashlib.sha1(repr(ck).encode("utf-8")).hexdigest()[:14]}"'
-        if len(_CAPSULES_CACHE) > 8:
-            _CAPSULES_CACHE.clear()
-        _CAPSULES_CACHE[ck] = (payload, etag)
-    else:
-        payload, etag = hit
-    handler.send_json(200, payload, cache_control="private, no-cache", etag=etag)
+        hit = _CAPSULES_ENC_CACHE.put(ck, (raw_b, gz_b, br_b, etag))
+    raw_b, gz_b, br_b, etag = hit
+    fast_cache.send_encoded_bytes(
+        handler, 200, "application/json; charset=utf-8", raw_b, gz_b, br_b,
+        etag=etag, cache_control="private, no-cache", head_only=(handler.command == "HEAD"),
+    )
     return True
 
 

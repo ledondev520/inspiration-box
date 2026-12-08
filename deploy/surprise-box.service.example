@@ -1,20 +1,48 @@
 [Unit]
 Description=Inspiration Box Private Web App
-After=network-online.target
+After=network-online.target surprise-box-drive.service
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=surprise-box
 Group=surprise-box
 WorkingDirectory=/opt/surprise-box
+# Defaults first; /etc/surprise-box/env (loaded last) can override any value cleanly
 Environment=BOX_HOST=127.0.0.1
-Environment=BOX_PORT=8780
+Environment=BOX_PORT=18820
+Environment=BOX_WEB_DIR=/opt/surprise-box/web
 Environment=BOX_DATA_DIR=/var/lib/surprise-box
+Environment=BOX_COOKIE_PATH=/box/
 Environment=BOX_PUBLIC_URL=https://example.com/box
+# Zero-copy Nginx X-Accel-Redirect internal channels (match deploy/nginx-box.conf.example)
+Environment=BOX_ACCEL_PREFIX=/_box_media/
+Environment=BOX_COLD_ACCEL_PREFIX=/_box_cold_cache/
+Environment=BOX_PUB_ACCEL_PREFIX=/_box_published/
+# Serve pre-compressed in-memory .br/.gz directly; avoid redundant Nginx dynamic Brotli CPU
+Environment=BOX_NGINX_BROTLI=0
+# Background-warm RAG index at startup without blocking /api/health
+Environment=BOX_PRELOAD_RAG=1
+# 16 GiB local cold-media LRU budget (keeps historical mp3 + recent mp4/pdf/pptx off Drive)
+Environment=BOX_COLD_CACHE_MAX_BYTES=17179869184
 EnvironmentFile=-/etc/surprise-box/env
 ExecStart=/usr/bin/python3 /opt/surprise-box/server.py
-Restart=always
+Restart=on-failure
 RestartSec=3
+
+# Priority & memory protection against background pipeline jobs and swap paging
+Nice=-5
+IOWeight=200
+MemoryLow=384M
+LimitNOFILE=65535
+
+# Sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/surprise-box
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 [Install]
 WantedBy=multi-user.target

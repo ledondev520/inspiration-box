@@ -1,0 +1,42 @@
+[Unit]
+Description=Inspiration Box Google Drive Loopback Read-Only Media Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=surprise-box
+Group=surprise-box
+# Long dir-cache (24h) + ChangeNotify poll (1m) eliminates periodic 1.2s-6.0s Drive re-listing stalls.
+# VFS full cache with 8M read-ahead accelerates mid-file Range seeks for uncached large media.
+ExecStart=/usr/bin/rclone serve http gdrive:ai-workspace/surprise-box-media \
+  --config /var/lib/surprise-box/rclone/rclone.conf \
+  --addr 127.0.0.1:18825 \
+  --read-only \
+  --dir-cache-time 24h \
+  --poll-interval 1m \
+  --vfs-cache-mode full \
+  --cache-dir /var/lib/surprise-box/rclone-vfs-cache \
+  --vfs-cache-max-size 2G \
+  --vfs-cache-max-age 168h \
+  --vfs-read-ahead 8M \
+  --buffer-size 8M
+Restart=always
+RestartSec=3
+
+# Moderate priority: keep cold playback responsive without starving foreground web server
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=4
+MemoryMax=512M
+LimitNOFILE=16384
+
+# Sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/surprise-box
+
+[Install]
+WantedBy=multi-user.target

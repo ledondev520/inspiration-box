@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import drive_proxy
+import fast_cache
 
 _SHARE_RE = re.compile(r"^/s/(\d{1,3})(?:/(cover))?/?$")
 _IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -59,15 +60,11 @@ def _check_guest_rate(ip: str, limit: int = 80, window: float = 600.0) -> bool:
 
 def _read_guest_store(data_dir: Path) -> dict:
     p = data_dir / "guest_signals.json"
-    if p.is_file():
-        try:
-            obj = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(obj, dict):
-                obj.setdefault("runs", {})
-                obj.setdefault("visitors", {})
-                return obj
-        except Exception:
-            pass
+    obj, _ = fast_cache.SHARED_JSON_CACHE.get(p, lambda: {"updated_at": "", "runs": {}, "visitors": {}})
+    if isinstance(obj, dict):
+        obj.setdefault("runs", {})
+        obj.setdefault("visitors", {})
+        return obj
     return {"updated_at": "", "runs": {}, "visitors": {}}
 
 
@@ -75,8 +72,9 @@ def _write_guest_store(data_dir: Path, store: dict) -> None:
     p = data_dir / "guest_signals.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(store, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.write_bytes(fast_cache.fast_dumps_bytes(store) + b"\n")
     os.replace(tmp, p)
+    fast_cache.SHARED_JSON_CACHE.put_after_write(p, store)
 
 
 def _run_counts(run_rec: dict) -> dict:
@@ -216,11 +214,16 @@ def _fmt_dur(sec: int) -> str:
 
 
 def _safe_media(media_dir: Path, filename: str) -> Path | None:
-    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+    clean = (filename or "").lstrip("/")
+    if not clean or "\\" in clean or ".." in Path(clean).parts:
         return None
-    cand = (media_dir / filename).resolve()
     root = media_dir.resolve()
-    if cand.parent != root or cand.suffix.lower() not in _IMG_EXTS or not cand.is_file():
+    cand = (root / clean).resolve()
+    try:
+        cand.relative_to(root)
+    except ValueError:
+        return None
+    if cand.suffix.lower() not in _IMG_EXTS or not cand.is_file():
         return None
     return cand
 
@@ -239,7 +242,8 @@ def _is_portrait_image(path: Path | None) -> bool:
     if not path or not path.is_file():
         return False
     try:
-        b = path.read_bytes()[:32]
+        with path.open("rb") as f:
+            b = f.read(32)
     except OSError:
         return False
     w = h = 0
@@ -315,6 +319,7 @@ def handle_get(
     data_dir: Path | None = None,
     session_secret: str = "",
     sync_token: str = "",
+    accel_prefix: str = "",
 ) -> bool:
     if path == "/api/sync/guest-signals":
         auth = handler.headers.get("Authorization", "")
@@ -388,6 +393,13 @@ def handle_get(
         fname = _pick_cover_filename(item, media_dir)
         fp = _safe_media(media_dir, fname) if fname else None
         if fp:
+            rel_cov = fp.relative_to(media_dir.resolve()).as_posix()
+            use_accel = accel_prefix or os.environ.get("BOX_ACCEL_PREFIX", "").strip()
+            if fast_cache.try_serve_accel_or_sidecar(
+                handler, fp, accel_prefix=use_accel, accel_rel=rel_cov,
+                cache_control="private, max-age=3600", head_only=head_only,
+            ):
+                return True
             handler.serve_file(fp, cache_control="private, max-age=3600", head_only=head_only)
             return True
         if fname and Path(fname).suffix.lower() in _IMG_EXTS:

@@ -17,9 +17,9 @@ import sys
 import threading
 import time
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import ai_assist_routes
 import anthology_routes
@@ -27,10 +27,12 @@ import box_helpers
 import bundle_routes
 import deep_routes
 import drive_proxy
+import fast_cache
 import lab_routes
 import rag_routes
 import rss_routes
 import share_routes
+import spark_expand
 import spark_routes
 
 HOST = os.environ.get("BOX_HOST", "127.0.0.1")
@@ -52,31 +54,34 @@ SHARE_TOKEN = os.environ.get("BOX_SHARE_TOKEN", "").strip()
 SYNC_TOKEN = os.environ.get("BOX_SYNC_TOKEN", "").strip()
 RSS_TOKEN = os.environ.get("BOX_RSS_TOKEN", "").strip()
 SESSION_SECRET = os.environ.get("BOX_SESSION_SECRET", "").strip() or secrets.token_hex(32)
+QUIET_LOG = os.environ.get("BOX_QUIET_LOG", "0").strip().lower() in ("1", "true", "yes")
 
 FEEDBACK_LOCK = threading.Lock()
 MANIFEST_LOCK = threading.Lock()
-_MANIFEST_CACHE: tuple[int, int, dict] | None = None
-_BOX_RESP_CACHE: dict[str, bytes] = {}
-_ITEM_RESP_CACHE: dict[str, bytes] = {}
+_MANIFEST_SF = fast_cache.SingleFlight()
+_MANIFEST_CACHE: tuple[str, int, int, dict] | None = None
+_BOX_RESP_CACHE = fast_cache.EncodedRespCache(max_entries=24)
+_BOX_SF = fast_cache.SingleFlight()
+_ITEM_RESP_CACHE = fast_cache.EncodedRespCache(max_entries=160)
+_SEARCH_RESP_CACHE = fast_cache.EncodedRespCache(max_entries=64)
+_PROTO_RESP_CACHE = fast_cache.EncodedRespCache(max_entries=24)
 _GZIP_CACHE: dict[tuple[str, int, int], bytes] = {}
-_INDEX_HTML_CACHE: tuple[tuple[tuple[str, int], ...], bytes, str] | None = None
-DETAIL_ONLY_KEYS = (
-    "markdown", "sources", "data_table", "cost_note", "slides", "audio_clips",
-    "shorts", "images", "flow_media", "reusable_workflow", "docs_url", "note_path", "notebook",
-)
-SLIM_VISUAL_KEYS = ("pillar", "short_title", "for_you_one", "share_hook", "freshness_badge")
+_GZIP_LOCK = threading.Lock()
+_INDEX_HTML_CACHE: tuple[tuple[tuple[str, int], ...], bytes, bytes, bytes, str] | None = None
+
+DETAIL_ONLY_KEYS = box_helpers.DETAIL_ONLY_KEYS
+SLIM_VISUAL_KEYS = box_helpers.SLIM_VISUAL_KEYS
 VERSIONED_ASSETS = (
     "styles.css", "components.css", "triage.css", "gpu-lab.css", "player.css", "spark.css", "radar.css",
-    "charts.js", "canvas-viewer.js", "study.js", "triage.js", "gpu-lab.js",
+    "cache-store.js", "prefetch.js", "charts.js", "canvas-viewer.js", "study.js", "triage.js", "gpu-lab.js",
     "player.js", "slides.js", "detail-helpers.js", "spark.js", "radar.js", "ai-assist.js",
     "share-poster.js", "offline-detail.js", "app.js",
 )
-ACCEL_EXTS = frozenset({".mp4", ".mp3", ".m4a", ".jpg", ".jpeg", ".png", ".webp", ".pdf", ".pptx"})
+ACCEL_EXTS = frozenset({".mp4", ".mp3", ".m4a", ".jpg", ".jpeg", ".png", ".webp", ".pdf", ".pptx", ".svg", ".canvas", ".json"})
 RATE_LOCK = threading.Lock()
 LOGIN_FAILS: dict[str, list[float]] = {}
 MAX_LOGIN_FAILS = 15
 LOGIN_WINDOW_SEC = 600
-
 VALID_RATINGS = {"", "spark", "ok", "deep", "dismiss"}
 
 mimetypes.add_type("application/manifest+json", ".webmanifest")
@@ -92,10 +97,7 @@ def _share_fp() -> str:
 
 
 def sign_session(issued_at: int, role: str = "owner") -> str:
-    if role == "guest":
-        payload = f"v1g.{issued_at}.{_share_fp()}"
-    else:
-        payload = f"v1.{issued_at}"
+    payload = f"v1g.{issued_at}.{_share_fp()}" if role == "guest" else f"v1.{issued_at}"
     sig = hmac.new(SESSION_SECRET.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
@@ -132,16 +134,10 @@ def verify_session(token: str | None) -> bool:
 
 
 def read_feedback() -> dict:
-    with FEEDBACK_LOCK:
-        if not FEEDBACK_PATH.exists():
-            return {"items": {}}
-        try:
-            data = json.loads(FEEDBACK_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("items"), dict):
-                return data
-        except Exception:
-            pass
-        return {"items": {}}
+    obj, _ = fast_cache.SHARED_JSON_CACHE.get(FEEDBACK_PATH, lambda: {"items": {}})
+    if isinstance(obj, dict) and isinstance(obj.get("items"), dict):
+        return obj
+    return {"items": {}}
 
 
 def write_feedback_item(run_number: int, rating: str, note: str) -> dict:
@@ -149,21 +145,10 @@ def write_feedback_item(run_number: int, rating: str, note: str) -> dict:
     now_iso = dt.datetime.now(TZ_CST).isoformat(timespec="seconds")
     with FEEDBACK_LOCK:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        data = {"items": {}}
-        if FEEDBACK_PATH.exists():
-            try:
-                loaded = json.loads(FEEDBACK_PATH.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and isinstance(loaded.get("items"), dict):
-                    data = loaded
-            except Exception:
-                pass
+        cur = read_feedback()
+        data = {"items": dict(cur.get("items") or {})}
         prev_rating = (data["items"].get(key) or {}).get("rating", "")
-        entry = {
-            "run_number": run_number,
-            "rating": rating,
-            "note": note,
-            "updated_at": now_iso,
-        }
+        entry = {"run_number": run_number, "rating": rating, "note": note, "updated_at": now_iso}
         if not rating and not note:
             data["items"].pop(key, None)
         else:
@@ -171,43 +156,19 @@ def write_feedback_item(run_number: int, rating: str, note: str) -> dict:
         tmp = FEEDBACK_PATH.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, FEEDBACK_PATH)
+        fast_cache.SHARED_JSON_CACHE.put_after_write(FEEDBACK_PATH, data)
         _BOX_RESP_CACHE.clear()
-        _ITEM_RESP_CACHE.clear()
-        # Append-only incremental history log (never rewrites or copies old records)
+        # Only invalidate guest item caches (owner detail responses never include feedback)
+        _ITEM_RESP_CACHE.delete_where(lambda k: isinstance(k, tuple) and len(k) > 0 and k[0] == "guest")
+        _SEARCH_RESP_CACHE.delete_where(lambda k: isinstance(k, tuple) and len(k) > 0 and k[0] == "guest")
         ev = {"ts": now_iso, "run": run_number, "prev": prev_rating, "rating": rating, "note": note}
         with EVENTS_PATH.open("a", encoding="utf-8") as ef:
             ef.write(json.dumps(ev, ensure_ascii=False) + "\n")
         return entry
 
 
-def _build_manifest_state(data: dict, mtime_ns: int, size: int) -> dict:
-    items = data.get("items", []) if isinstance(data.get("items"), list) else []
-    by_run: dict[int, dict] = {}
-    slim_items: list[dict] = []
-    search_docs: list[dict] = []
-    for item in items:
-        rn = int(item.get("run_number", 0) or 0)
-        by_run[rn] = item
-        slim = {k: v for k, v in item.items() if k not in DETAIL_ONLY_KEYS}
-        if isinstance(slim.get("visual"), dict):
-            vis = slim["visual"]
-            slim_vis = {k: vis[k] for k in SLIM_VISUAL_KEYS if k in vis}
-            if not slim.get("cover") and "card_stat" in vis:
-                slim_vis["card_stat"] = vis["card_stat"]
-            slim["visual"] = slim_vis
-        slim["has_detail"] = True
-        if item.get("shorts"):
-            slim["shorts_count"] = len(item["shorts"])
-        slim_items.append(slim)
-        search_docs.append(box_helpers.build_search_doc(item))
-    return {
-        "mtime_ns": mtime_ns,
-        "size": size,
-        "data": data,
-        "by_run": by_run,
-        "slim_items": slim_items,
-        "search_docs": search_docs,
-    }
+_compute_detail_ver = box_helpers.compute_detail_ver
+_build_manifest_state = box_helpers.build_manifest_state
 
 
 def _get_manifest_state() -> dict:
@@ -218,161 +179,170 @@ def _get_manifest_state() -> dict:
     except OSError:
         empty = {"meta": {"progress": 0, "max_runs": 36, "updated_at": ""}, "items": []}
         return _build_manifest_state(empty, 0, 0)
-    with MANIFEST_LOCK:
-        if _MANIFEST_CACHE and _MANIFEST_CACHE[0] == st.st_mtime_ns and _MANIFEST_CACHE[1] == st.st_size:
-            return _MANIFEST_CACHE[2]
+    fpath = PUBLISHED_DIR / "feed.json"
+    fst = None
     try:
-        data = json.loads(mpath.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            state = _build_manifest_state(data, st.st_mtime_ns, st.st_size)
-            with MANIFEST_LOCK:
-                _MANIFEST_CACHE = (st.st_mtime_ns, st.st_size, state)
-                _BOX_RESP_CACHE.clear()
-                _ITEM_RESP_CACHE.clear()
-            return state
-    except Exception:
-        pass
-    empty = {"meta": {"progress": 0, "max_runs": 36, "updated_at": ""}, "items": []}
-    return _build_manifest_state(empty, 0, 0)
+        fst = fpath.stat()
+        if fst.st_mtime_ns < st.st_mtime_ns:
+            fst = None
+    except OSError:
+        fst = None
+    cache_key = (str(mpath), st.st_mtime_ns, st.st_size, fst.st_mtime_ns if fst else 0)
+    with MANIFEST_LOCK:
+        if _MANIFEST_CACHE and _MANIFEST_CACHE[:3] == (str(mpath), st.st_mtime_ns, st.st_size):
+            cached_st = _MANIFEST_CACHE[3]
+            if cached_st.get("_feed_mtime_ns", 0) == (fst.st_mtime_ns if fst else 0):
+                return cached_st
+
+    def _load() -> dict:
+        global _MANIFEST_CACHE
+        try:
+            data = fast_cache.fast_loads(mpath.read_bytes())
+            if isinstance(data, dict):
+                feed_map: dict[int, dict] | None = None
+                feed_ver = ""
+                if fst is not None:
+                    try:
+                        fobj = fast_cache.fast_loads(fpath.read_bytes())
+                        if isinstance(fobj, dict) and isinstance(fobj.get("items"), list):
+                            feed_map = {int(x.get("run_number") or 0): x for x in fobj["items"] if isinstance(x, dict)}
+                            feed_ver = str(fobj.get("manifest_ver") or fobj.get("feed_hash") or "")[:16]
+                    except Exception:
+                        feed_map = None
+                state = _build_manifest_state(data, st.st_mtime_ns, st.st_size, feed_items=feed_map, feed_ver=feed_ver)
+                state["_feed_mtime_ns"] = fst.st_mtime_ns if fst else 0
+                with MANIFEST_LOCK:
+                    _MANIFEST_CACHE = (str(mpath), st.st_mtime_ns, st.st_size, state)
+                    _BOX_RESP_CACHE.clear()
+                    _ITEM_RESP_CACHE.clear()
+                    _SEARCH_RESP_CACHE.clear()
+                return state
+        except Exception:
+            pass
+        empty = {"meta": {"progress": 0, "max_runs": 36, "updated_at": ""}, "items": []}
+        return _build_manifest_state(empty, 0, 0)
+
+    return _MANIFEST_SF.do(cache_key, _load)
+
+
+def _ensure_search_docs(state: dict) -> list[dict]:
+    docs = state.get("search_docs")
+    if docs is not None:
+        return docs
+    lock = state.get("search_lock")
+    if lock is None:
+        return [box_helpers.build_search_doc(it) for it in state["data"].get("items", [])]
+    with lock:
+        docs = state.get("search_docs")
+        if docs is not None:
+            return docs
+        built = [box_helpers.build_search_doc(it) for it in state["data"].get("items", [])]
+        state["search_docs"] = built
+        return built
 
 
 def latest_hero_cover(role: str | None) -> str:
-    """Return latest visible episode cover filename for authenticated Link: preload (never for unauth)."""
+    """Return latest visible episode cover path for authenticated Link: preload (never for unauth)."""
     if not role:
         return ""
     st = _get_manifest_state()
-    items = st.get("slim_items") or []
-    if not items:
+    cands = st.get("cover_candidates") or ()
+    if not cands:
         return ""
     fb_items = read_feedback().get("items", {})
-    best_rn = -1
-    best_cov = ""
-    for it in items:
-        rn = int(it.get("run_number") or 0)
-        if rn <= best_rn:
-            continue
+    for rn, cov in cands:
         if (fb_items.get(str(rn)) or {}).get("rating") == "dismiss":
             continue
-        cov = str(it.get("cover") or "").strip()
-        if cov:
-            best_rn = rn
-            best_cov = cov
-    return best_cov
+        return cov
+    return ""
 
 
 def load_manifest() -> dict:
     return _get_manifest_state()["data"]
 
 
-def _feedback_mtime_ns() -> int:
+def _feedback_sig() -> tuple[int, int]:
     try:
-        return FEEDBACK_PATH.stat().st_mtime_ns
+        st = FEEDBACK_PATH.stat()
+        return st.st_mtime_ns, st.st_size
     except OSError:
-        return 0
+        return 0, 0
 
 
-def _deep_jobs_mtime_ns() -> int:
+def _deep_jobs_sig() -> tuple[int, int]:
     try:
-        return (DATA_DIR / "deep_jobs.json").stat().st_mtime_ns
+        st = (DATA_DIR / "deep_jobs.json").stat()
+        return st.st_mtime_ns, st.st_size
     except OSError:
-        return 0
+        return 0, 0
+
+
+def _box_versions(st: dict, role: str) -> tuple[str, str]:
+    mv = st["manifest_ver"]
+    fb_sig = _feedback_sig()
+    dj_sig = _deep_jobs_sig() if role != "guest" else (0, 0)
+    raw_v = f"{role}:{mv}:{fb_sig[0]:x}:{fb_sig[1]:x}:{dj_sig[0]:x}:{dj_sig[1]:x}"
+    ver = hashlib.sha1(raw_v.encode("utf-8")).hexdigest()[:14]
+    return ver, mv
 
 
 def box_etag(slim: bool = True, role: str = "owner") -> str:
     st = _get_manifest_state()
-    return f'W/"box2-{role}-{st["mtime_ns"]:x}-{st["size"]:x}-{_feedback_mtime_ns():x}-{_deep_jobs_mtime_ns():x}-{1 if slim else 0}"'
+    ver, _ = _box_versions(st, role)
+    return f'W/"box3-{role}-{ver}-{1 if slim else 0}"'
 
 
-def _redact_guest_item(item: dict) -> dict:
-    entry = {k: v for k, v in item.items() if k not in ("note_path", "notebook", "docs_url", "feedback")}
-    if isinstance(entry.get("video"), dict):
-        v = dict(entry["video"])
-        v.pop("drive_url", None)
-        entry["video"] = v
-    if isinstance(entry.get("audio"), dict):
-        a = dict(entry["audio"])
-        a.pop("drive_url", None)
-        entry["audio"] = a
-    return entry
+_redact_guest_item = box_helpers.redact_guest_item
 
 
-def build_box_payload(slim: bool = True, role: str = "owner") -> dict:
+def build_box_payload(slim: bool = True, role: str = "owner", *, limit: int | None = None, offset: int = 0) -> dict:
     st = _get_manifest_state()
-    manifest = st["data"]
-    fb = read_feedback()
-    fb_items = fb.get("items", {})
-    base_items = st["slim_items"] if slim else manifest.get("items", [])
+    ver, mv = _box_versions(st, role)
     is_guest = role == "guest"
-    out_items = []
-    for item in base_items:
-        rn_key = str(item.get("run_number"))
-        fb_entry = fb_items.get(rn_key, {"rating": "", "note": "", "updated_at": ""})
-        if is_guest:
-            if fb_entry.get("rating") == "dismiss":
-                continue
-            out_items.append(_redact_guest_item(item))
-        else:
-            entry = dict(item)
-            entry["feedback"] = fb_entry
-            out_items.append(entry)
-    meta = dict(manifest.get("meta", {}))
-    if is_guest:
-        meta.pop("master_notebook", None)
-        meta["progress"] = len(out_items)
-    payload: dict = {
-        "role": role,
-        "share_enabled": bool(SHARE_TOKEN) if not is_guest else False,
-        "rss_enabled": bool(RSS_TOKEN) if not is_guest else bool(RSS_TOKEN and SHARE_TOKEN),
-        "meta": meta,
-        "items": out_items,
-    }
-    if not is_guest:
-        payload["feedback_summary"] = summarize_feedback(manifest, fb)
-        payload["deep_jobs"] = deep_routes.read_deep_jobs(DATA_DIR)
-    return payload
-
-
-def load_item_detail(run_number: int, role: str = "owner") -> tuple[dict, str] | None:
-    st = _get_manifest_state()
-    item = st["by_run"].get(run_number)
-    if not item:
-        return None
-    if role == "guest":
-        fb_entry = read_feedback().get("items", {}).get(str(run_number), {})
-        if fb_entry.get("rating") == "dismiss":
-            return None
-    etag = f'W/"item3-{role}-{run_number}-{st["mtime_ns"]:x}-{st["size"]:x}"'
-    raw_sources = item.get("sources") or []
-    sources_stub = [{"index": i, "title": s.get("title", ""), "lazy": True} for i, s in enumerate(raw_sources) if isinstance(s, dict)]
-    flow = item.get("flow_media")
-    if role == "guest" and isinstance(flow, dict):
-        flow = dict(flow)
-        if isinstance(flow.get("video"), dict):
-            fv = dict(flow["video"])
-            fv.pop("drive_url", None)
-            flow["video"] = fv
-    return (
-        {
-            "run_number": run_number,
-            "markdown": item.get("markdown", ""),
-            "sources": sources_stub,
-            "data_table": item.get("data_table"),
-            "slides": item.get("slides"),
-            "audio_clips": item.get("audio_clips") or [],
-            "shorts": item.get("shorts") or [],
-            "images": item.get("images") or [],
-            "flow_media": flow,
-            "visual": item.get("visual"),
-            "reusable_workflow": item.get("reusable_workflow", ""),
-            "docs_url": "" if role == "guest" else item.get("docs_url", ""),
-            "notebook": None if role == "guest" else item.get("notebook"),
-            "cost_note": "" if role == "guest" else item.get("cost_note", ""),
-        },
-        etag,
+    return box_helpers.build_box_payload_dict(
+        st, read_feedback(), slim=slim, role=role, ver=ver, mv=mv,
+        share_token=SHARE_TOKEN, rss_token=RSS_TOKEN,
+        deep_jobs=None if is_guest else deep_routes.read_deep_jobs(DATA_DIR),
+        daily_preview=None if is_guest else spark_expand.get_hot_daily_preview(DATA_DIR),
+        limit=limit, offset=offset,
     )
 
 
-def load_item_sources(run_number: int, role: str = "owner") -> tuple[dict, str] | None:
+def _get_box_encoded(slim: bool, role: str, *, limit: int | None = None, offset: int = 0) -> tuple[bytes, bytes, bytes, str]:
+    st = _get_manifest_state()
+    ver, _ = _box_versions(st, role)
+    hot_daily_tag = ""
+    if role != "guest" and slim and limit is None:
+        dp = spark_expand.get_hot_daily_preview(DATA_DIR)
+        hot_daily_tag = f":{dp.get('date')}:{dp.get('inbox_count')}" if dp else ""
+    etag = f'W/"box3-{role}-{ver}-{1 if slim else 0}"'
+    ck = (role, ver, slim, limit or 0, offset, hot_daily_tag)
+    hit = _BOX_RESP_CACHE.get(ck)
+    if hit is not None:
+        return hit
+
+    def _build() -> tuple[bytes, bytes, bytes, str]:
+        payload = build_box_payload(slim=slim, role=role, limit=limit, offset=offset)
+        raw = fast_cache.fast_dumps_bytes(payload)
+        raw, gz, br = fast_cache.compress_variants(raw, min_size=512)
+        return _BOX_RESP_CACHE.put(ck, (raw, gz, br, etag))
+
+    return _BOX_SF.do(ck, _build)
+
+
+def load_item_detail(run_number: int, role: str = "owner") -> tuple[dict, str, str] | None:
+    st = _get_manifest_state()
+    item = st["by_run"].get(run_number)
+    if not item:
+        return None
+    if role == "guest" and (read_feedback().get("items", {}).get(str(run_number)) or {}).get("rating") == "dismiss":
+        return None
+    dver = st["detail_vers"].get(run_number) or _compute_detail_ver(item)
+    etag = f'W/"item4-{role}-{run_number}-{dver}"'
+    return box_helpers.build_item_detail_dict(run_number, item, dver, role), etag, dver
+
+
+def load_item_sources(run_number: int, role: str = "owner") -> tuple[dict, str, str] | None:
     st = _get_manifest_state()
     item = st["by_run"].get(run_number)
     if not item:
@@ -381,12 +351,14 @@ def load_item_sources(run_number: int, role: str = "owner") -> tuple[dict, str] 
         fb_entry = read_feedback().get("items", {}).get(str(run_number), {})
         if fb_entry.get("rating") == "dismiss":
             return None
-    etag = f'W/"src-{role}-{run_number}-{st["mtime_ns"]:x}-{st["size"]:x}"'
-    return ({"run_number": run_number, "sources": item.get("sources") or []}, etag)
+    dver = st["detail_vers"].get(run_number) or _compute_detail_ver(item)
+    etag = f'W/"src2-{role}-{run_number}-{dver}"'
+    return ({"run_number": run_number, "detail_ver": dver, "sources": item.get("sources") or []}, etag, dver)
 
 
 def search_items(query: str, limit: int = 36, exclude_runs: set[int] | None = None) -> list[dict]:
-    return box_helpers.search_items(_get_manifest_state()["search_docs"], query, limit=limit, exclude_runs=exclude_runs)
+    st = _get_manifest_state()
+    return box_helpers.search_items(_ensure_search_docs(st), query, limit=limit, exclude_runs=exclude_runs)
 
 
 def render_versioned_index() -> tuple[bytes, str]:
@@ -401,49 +373,20 @@ def render_versioned_index() -> tuple[bytes, str]:
         versions[asset] = format(mt // 1_000_000, "x") if mt else "1"
     key = tuple(mtimes)
     if _INDEX_HTML_CACHE and _INDEX_HTML_CACHE[0] == key:
-        return _INDEX_HTML_CACHE[1], _INDEX_HTML_CACHE[2]
+        return _INDEX_HTML_CACHE[1], _INDEX_HTML_CACHE[4]
     html = idx_path.read_text(encoding="utf-8")
     for asset, ver in versions.items():
         html = html.replace(f'href="{asset}"', f'href="{asset}?v={ver}"').replace(f'src="{asset}"', f'src="{asset}?v={ver}"')
-    raw = html.encode("utf-8")
+    raw, gz, br = fast_cache.compress_variants(html.encode("utf-8"), min_size=256)
     etag = f'W/"idx-{hashlib.sha1(raw).hexdigest()[:12]}"'
-    _INDEX_HTML_CACHE = (key, raw, etag)
+    _INDEX_HTML_CACHE = (key, raw, gz, br, etag)
     return raw, etag
 
 
-def cached_gzip(path: Path, st: os.stat_result) -> bytes:
-    if st.st_size > 2_097_152:
-        return gzip.compress(path.read_bytes(), compresslevel=6)
-    key = (str(path), st.st_mtime_ns, st.st_size)
-    hit = _GZIP_CACHE.get(key)
-    if hit is not None:
-        return hit
-    comp = gzip.compress(path.read_bytes(), compresslevel=6)
-    if len(_GZIP_CACHE) > 64:
-        _GZIP_CACHE.clear()
-    _GZIP_CACHE[key] = comp
-    return comp
-
-
-def summarize_feedback(manifest: dict, fb: dict) -> dict:
-    return box_helpers.summarize_feedback(manifest, fb)
-
-
-def safe_resolve(base: Path, rel: str) -> Path | None:
-    clean = unquote(rel).lstrip("/")
-    if not clean or ".." in Path(clean).parts:
-        return None
-    base_real = base.resolve()
-    target = (base_real / clean).resolve()
-    try:
-        target.relative_to(base_real)
-    except ValueError:
-        return None
-    return target if target.is_file() else None
-
-
-def inject_prototype_theme(html_text: str, theme: str = "light") -> str:
-    return box_helpers.inject_prototype_theme(html_text, theme=theme)
+cached_gzip = fast_cache.cached_gzip_file
+safe_resolve = fast_cache.safe_resolve
+summarize_feedback = box_helpers.summarize_feedback
+inject_prototype_theme = box_helpers.inject_prototype_theme
 
 
 class BoxHandler(BaseHTTPRequestHandler):
@@ -452,7 +395,8 @@ class BoxHandler(BaseHTTPRequestHandler):
     timeout = 65
 
     def log_message(self, fmt: str, *args) -> None:
-        sys.stderr.write(f"[box] {self.client_ip()} {fmt % args}\n")
+        if not QUIET_LOG:
+            sys.stderr.write(f"[box] {self.client_ip()} {fmt % args}\n")
 
     def client_ip(self) -> str:
         return self.headers.get("X-Real-IP") or self.client_address[0]
@@ -481,48 +425,49 @@ class BoxHandler(BaseHTTPRequestHandler):
         return self.auth_role() is not None
 
     def _etag_matches(self, etag: str) -> bool:
-        inm = self.headers.get("If-None-Match", "")
-        return bool(inm and etag in [t.strip() for t in inm.split(",")])
+        return fast_cache.etag_matches(self, etag)
 
     def client_wants_gzip(self, brotli_handled: bool = True) -> bool:
         ae = self.headers.get("Accept-Encoding", "").lower()
         if "gzip" not in ae:
             return False
-        if brotli_handled and "br" in ae and self.headers.get("X-Forwarded-Proto"):
+        if brotli_handled and "br" in ae and fast_cache.nginx_handles_brotli() and self.headers.get("X-Forwarded-Proto"):
             return False
         return True
 
     def send_json(self, code: int, payload: dict, extra_headers: dict[str, str] | None = None, cache_control: str = "private, no-store", etag: str | None = None) -> None:
-        if code == 200 and etag and self._etag_matches(etag):
-            self.send_response(HTTPStatus.NOT_MODIFIED)
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", cache_control)
-            self.end_headers()
+        if code == 200 and etag and fast_cache.etag_matches(self, etag):
+            fast_cache.send_304(self, etag, cache_control)
             return
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        use_gzip = len(body) > 1024 and self.client_wants_gzip(brotli_handled=True)
-        if use_gzip:
-            body = gzip.compress(body, compresslevel=6)
-        self._send_raw_json(code, body, use_gzip, extra_headers=extra_headers, cache_control=cache_control, etag=etag)
+        raw = fast_cache.fast_dumps_bytes(payload)
+        raw, gz, br = fast_cache.compress_variants(raw, min_size=1024)
+        fast_cache.send_encoded_bytes(
+            self, code, "application/json; charset=utf-8", raw, gz, br,
+            etag=etag, cache_control=cache_control, extra_headers=extra_headers,
+            head_only=(self.command == "HEAD"),
+        )
 
     def _send_raw_json(self, code: int, body: bytes, is_gzip: bool, extra_headers: dict[str, str] | None = None, cache_control: str = "private, no-store", etag: str | None = None) -> None:
+        fast_cache.send_encoded_bytes(
+            self, code, "application/json; charset=utf-8",
+            b"" if is_gzip else body, body if is_gzip else b"", b"",
+            etag=etag, cache_control=cache_control, extra_headers=extra_headers, head_only=(self.command == "HEAD"),
+        ) if not is_gzip else self._send_gz_json(code, body, extra_headers, cache_control, etag)
+
+    def _send_gz_json(self, code: int, body: bytes, extra_headers: dict[str, str] | None, cache_control: str, etag: str | None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        if self.command == "POST" and not getattr(self, "_body_consumed", False) and int(self.headers.get("Content-Length", "0") or 0) > 0:
-            self.close_connection = True
-            self.send_header("Connection", "close")
-        if is_gzip:
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
         if etag:
             self.send_header("ETag", etag)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache_control)
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def read_json_body(self, limit: int = 32768) -> dict | None:
         try:
@@ -534,103 +479,143 @@ class BoxHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         self._body_consumed = True
         try:
-            data = json.loads(raw.decode("utf-8"))
+            data = fast_cache.fast_loads(raw)
             return data if isinstance(data, dict) else None
         except Exception:
             return None
 
     def serve_file(self, path: Path, cache_control: str = "private, no-cache", head_only: bool = False) -> None:
-        st = path.stat()
-        size = st.st_size
-        etag = f'W/"{st.st_mtime_ns:x}-{size:x}"'
-        range_header = self.headers.get("Range")
-        inm = self.headers.get("If-None-Match", "")
-        if not range_header and inm and etag in [t.strip() for t in inm.split(",")]:
-            self.send_response(HTTPStatus.NOT_MODIFIED)
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", cache_control)
-            self.end_headers()
-            return
-
-        ctype, _ = mimetypes.guess_type(str(path))
-        if not ctype:
-            ctype = "application/octet-stream"
-        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
-            ctype += "; charset=utf-8"
-
-        suf = path.suffix.lower()
-        if (
-            not range_header
-            and size > 4096
-            and suf in (".html", ".json", ".js", ".css", ".svg", ".canvas")
-            and self.client_wants_gzip(brotli_handled=(suf != ".canvas"))
-        ):
-            payload = cached_gzip(path, st)
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Vary", "Accept-Encoding")
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", cache_control)
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            if not head_only:
-                self.wfile.write(payload)
-            return
-
-        start, end = 0, size - 1
-        status = HTTPStatus.OK
-
-        if range_header and range_header.startswith("bytes=") and size > 0:
-            spec = range_header[6:].split(",")[0].strip()
-            m = re.match(r"^(\d*)-(\d*)$", spec)
-            if m:
-                s_str, e_str = m.groups()
-                if s_str and e_str:
-                    start, end = int(s_str), min(int(e_str), size - 1)
-                elif s_str:
-                    start, end = int(s_str), size - 1
-                elif e_str:
-                    suffix = int(e_str)
-                    start, end = max(0, size - suffix), size - 1
-                if start >= size or start > end:
-                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                status = HTTPStatus.PARTIAL_CONTENT
-
-        length = max(0, end - start + 1) if size > 0 else 0
-        self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("ETag", etag)
-        self.send_header("Cache-Control", cache_control)
-        if status == HTTPStatus.PARTIAL_CONTENT:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        self.send_header("Content-Length", str(length))
-        self.end_headers()
-        if head_only or length == 0:
-            return
-        with path.open("rb") as f:
-            f.seek(start)
-            remaining = length
-            while remaining > 0:
-                chunk = f.read(min(65536, remaining))
-                if not chunk:
-                    break
-                try:
-                    self.wfile.write(chunk)
-                except (BrokenPipeError, ConnectionResetError):
-                    break
-                remaining -= len(chunk)
+        fast_cache.serve_static_file(self, path, cache_control=cache_control, head_only=head_only)
 
     def do_HEAD(self) -> None:
         self._handle_get(head_only=True)
 
     def do_GET(self) -> None:
         self._handle_get(head_only=False)
+
+    def _handle_get_box(self, qs: dict, role: str, head_only: bool) -> None:
+        slim = qs.get("full", ["0"])[0] != "1"
+        st = _get_manifest_state()
+        cur_ver, cur_mv = _box_versions(st, role)
+
+        since_ver = (qs.get("since_ver", [""])[0] or "").strip()
+        since_mv = (qs.get("since_manifest", [""])[0] or "").strip()
+        if slim and since_ver and since_ver == cur_ver:
+            self.send_json(200, {"ok": True, "unchanged": True, "version": cur_ver, "manifest_ver": cur_mv}, cache_control="private, no-cache")
+            return
+        if slim and since_mv and since_mv == cur_mv and since_ver and since_ver != cur_ver and role != "guest":
+            fb = read_feedback()
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "delta": True,
+                    "version": cur_ver,
+                    "manifest_ver": cur_mv,
+                    "feedback": fb.get("items", {}),
+                    "feedback_summary": summarize_feedback(st["data"], fb),
+                    "deep_jobs": deep_routes.read_deep_jobs(DATA_DIR),
+                },
+                cache_control="private, no-cache",
+            )
+            return
+
+        limit = None
+        offset = 0
+        raw_lim = (qs.get("limit", [""])[0] or "").strip()
+        if raw_lim.isdigit() and int(raw_lim) > 0:
+            limit = min(500, int(raw_lim))
+            raw_off = (qs.get("offset", ["0"])[0] or "0").strip()
+            offset = int(raw_off) if raw_off.isdigit() else 0
+
+        raw, gz, br, etag = _get_box_encoded(slim=slim, role=role, limit=limit, offset=offset)
+        fast_cache.send_encoded_bytes(
+            self, HTTPStatus.OK, "application/json; charset=utf-8", raw, gz, br,
+            etag=etag, cache_control="private, no-cache", head_only=head_only,
+        )
+
+    def _handle_get_item(self, run_number: int, role: str, qs: dict, head_only: bool, sources_only: bool) -> None:
+        req_v = (qs.get("v", [""])[0] or "").strip()
+        st = _get_manifest_state()
+        item = st["by_run"].get(run_number)
+        if not item:
+            self.send_json(404, {"error": "not_found"})
+            return
+        if role == "guest" and (read_feedback().get("items", {}).get(str(run_number)) or {}).get("rating") == "dismiss":
+            self.send_json(404, {"error": "not_found"})
+            return
+
+        dver = st["detail_vers"].get(run_number) or _compute_detail_ver(item)
+        matched_v = bool(req_v and req_v == dver)
+        cache_ctrl = "private, max-age=31536000, immutable" if matched_v else ("private, max-age=3600" if sources_only else "private, no-cache")
+
+        # Fast path: static pre-split shard via BOX_PUB_ACCEL_PREFIX (owner only)
+        if role != "guest" and lab_routes.get_pub_accel_prefix():
+            shard_name = f"r{run_number:02d}-sources.json" if sources_only else f"r{run_number:02d}.json"
+            shard_p = PUBLISHED_DIR / "items" / shard_name
+            try:
+                if shard_p.is_file() and shard_p.stat().st_mtime_ns >= st["mtime_ns"]:
+                    if lab_routes.try_serve_pub_accel(self, shard_p, PUBLISHED_DIR, cache_control=cache_ctrl, head_only=head_only):
+                        return
+            except OSError:
+                pass
+
+        kind = "src" if sources_only else "item"
+        ck = (role, kind, run_number, dver)
+        hit = _ITEM_RESP_CACHE.get(ck)
+        if hit is None:
+            found = load_item_sources(run_number, role=role) if sources_only else load_item_detail(run_number, role=role)
+            if not found:
+                self.send_json(404, {"error": "not_found"})
+                return
+            payload, etag, _ = found
+            raw = fast_cache.fast_dumps_bytes(payload)
+            raw, gz, br = fast_cache.compress_variants(raw, min_size=512)
+            hit = _ITEM_RESP_CACHE.put(ck, (raw, gz, br, etag))
+        raw, gz, br, etag = hit
+        fast_cache.send_encoded_bytes(
+            self, HTTPStatus.OK, "application/json; charset=utf-8", raw, gz, br,
+            etag=etag, cache_control=cache_ctrl, head_only=head_only,
+        )
+
+    def _handle_get_items_batch(self, qs: dict, role: str, head_only: bool) -> None:
+        raw_runs = (qs.get("runs", [""])[0] or "").strip()
+        runs: list[int] = []
+        seen: set[int] = set()
+        for part in raw_runs.split(","):
+            s = part.strip()
+            if s.isdigit():
+                rn = int(s)
+                if 1 <= rn <= 999 and rn not in seen:
+                    seen.add(rn)
+                    runs.append(rn)
+                    if len(runs) >= 12:
+                        break
+        if not runs:
+            self.send_json(400, {"error": "invalid_runs"})
+            return
+        st = _get_manifest_state()
+        mv = st["manifest_ver"]
+        fb_sig = _feedback_sig() if role == "guest" else (0, 0)
+        ck = (role, "batch", tuple(runs), mv, fb_sig)
+        hit = _ITEM_RESP_CACHE.get(ck)
+        if hit is None:
+            out_map: dict[str, dict] = {}
+            for rn in runs:
+                found = load_item_detail(rn, role=role)
+                if found:
+                    out_map[str(rn)] = found[0]
+            raw = fast_cache.fast_dumps_bytes({"ok": True, "version": mv, "items": out_map})
+            raw, gz, br = fast_cache.compress_variants(raw, min_size=512)
+            etag = f'W/"batch-{role}-{hashlib.sha1(raw).hexdigest()[:12]}"'
+            hit = _ITEM_RESP_CACHE.put(ck, (raw, gz, br, etag))
+        raw, gz, br, etag = hit
+        req_v = (qs.get("v", [""])[0] or "").strip()
+        cc = "private, max-age=31536000, immutable" if (req_v and req_v == mv and role != "guest") else "private, no-cache"
+        fast_cache.send_encoded_bytes(
+            self, HTTPStatus.OK, "application/json; charset=utf-8", raw, gz, br,
+            etag=etag, cache_control=cc, head_only=head_only,
+        )
 
     def _handle_get(self, head_only: bool) -> None:
         parsed = urlparse(self.path)
@@ -672,25 +657,15 @@ class BoxHandler(BaseHTTPRequestHandler):
             if not role:
                 self.send_json(401, {"error": "auth_required"})
                 return
-            slim = qs.get("full", ["0"])[0] != "1"
-            etag = box_etag(slim=slim, role=role)
-            if self._etag_matches(etag):
-                self.send_response(HTTPStatus.NOT_MODIFIED)
-                self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "private, no-cache")
-                self.end_headers()
+            self._handle_get_box(qs, role, head_only)
+            return
+
+        if path == "/api/items/batch":
+            role = self.auth_role()
+            if not role:
+                self.send_json(401, {"error": "auth_required"})
                 return
-            want_gzip = self.client_wants_gzip(brotli_handled=True)
-            cache_key = f"{etag}:{'gz' if want_gzip else 'raw'}"
-            cached_body = _BOX_RESP_CACHE.get(cache_key)
-            if cached_body is None:
-                raw_bytes = json.dumps(build_box_payload(slim=slim, role=role), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                cached_body = gzip.compress(raw_bytes, compresslevel=6) if (want_gzip and len(raw_bytes) > 1024) else raw_bytes
-                if len(_BOX_RESP_CACHE) > 12:
-                    _BOX_RESP_CACHE.clear()
-                _BOX_RESP_CACHE[cache_key] = cached_body
-            is_gz = want_gzip and cached_body[:2] == b"\x1f\x8b"
-            self._send_raw_json(200, cached_body, is_gz, cache_control="private, no-cache", etag=etag)
+            self._handle_get_items_batch(qs, role, head_only)
             return
 
         if path == "/api/search":
@@ -699,12 +674,24 @@ class BoxHandler(BaseHTTPRequestHandler):
                 self.send_json(401, {"error": "auth_required"})
                 return
             q = (qs.get("q", [""])[0] or "").strip()[:120]
-            excluded = None
-            if role == "guest":
-                fb_items = read_feedback().get("items", {})
-                excluded = {int(k) for k, v in fb_items.items() if k.isdigit() and v.get("rating") == "dismiss"}
-            hits = search_items(q, exclude_runs=excluded)
-            self.send_json(200, {"q": q, "total": len(hits), "hits": hits}, cache_control="private, no-store")
+            st = _get_manifest_state()
+            fb_sig = _feedback_sig() if role == "guest" else (0, 0)
+            ck = (role, st["manifest_ver"], fb_sig, q.lower())
+            hit = _SEARCH_RESP_CACHE.get(ck)
+            if hit is None:
+                excluded = None
+                if role == "guest":
+                    fb_items = read_feedback().get("items", {})
+                    excluded = {int(k) for k, v in fb_items.items() if k.isdigit() and v.get("rating") == "dismiss"}
+                hits = search_items(q, exclude_runs=excluded)
+                raw = fast_cache.fast_dumps_bytes({"q": q, "total": len(hits), "hits": hits})
+                raw, gz, br = fast_cache.compress_variants(raw, min_size=512)
+                hit = _SEARCH_RESP_CACHE.put(ck, (raw, gz, br, ""))
+            raw, gz, br, _ = hit
+            fast_cache.send_encoded_bytes(
+                self, HTTPStatus.OK, "application/json; charset=utf-8", raw, gz, br,
+                cache_control="private, no-store", head_only=head_only,
+            )
             return
 
         m_src = re.match(r"^/api/item/(\d{1,3})/sources$", path)
@@ -713,12 +700,7 @@ class BoxHandler(BaseHTTPRequestHandler):
             if not role:
                 self.send_json(401, {"error": "auth_required"})
                 return
-            found = load_item_sources(int(m_src.group(1)), role=role)
-            if not found:
-                self.send_json(404, {"error": "not_found"})
-                return
-            payload, etag = found
-            self.send_json(200, payload, cache_control="private, max-age=3600", etag=etag)
+            self._handle_get_item(int(m_src.group(1)), role, qs, head_only, sources_only=True)
             return
 
         m_item = re.match(r"^/api/item/(\d{1,3})$", path)
@@ -727,28 +709,7 @@ class BoxHandler(BaseHTTPRequestHandler):
             if not role:
                 self.send_json(401, {"error": "auth_required"})
                 return
-            found = load_item_detail(int(m_item.group(1)), role=role)
-            if not found:
-                self.send_json(404, {"error": "not_found"})
-                return
-            detail, etag = found
-            if self._etag_matches(etag):
-                self.send_response(HTTPStatus.NOT_MODIFIED)
-                self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "private, no-cache")
-                self.end_headers()
-                return
-            want_gzip = self.client_wants_gzip(brotli_handled=True)
-            ck = f"{etag}:{'gz' if want_gzip else 'raw'}"
-            cached_body = _ITEM_RESP_CACHE.get(ck)
-            if cached_body is None:
-                raw_b = json.dumps(detail, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                cached_body = gzip.compress(raw_b, compresslevel=6) if (want_gzip and len(raw_b) > 1024) else raw_b
-                if len(_ITEM_RESP_CACHE) > 64:
-                    _ITEM_RESP_CACHE.clear()
-                _ITEM_RESP_CACHE[ck] = cached_body
-            is_gz = want_gzip and cached_body[:2] == b"\x1f\x8b"
-            self._send_raw_json(200, cached_body, is_gz, cache_control="private, no-cache", etag=etag)
+            self._handle_get_item(int(m_item.group(1)), role, qs, head_only, sources_only=False)
             return
 
         m_proto = re.match(r"^/api/prototype/([a-zA-Z0-9._-]+)$", path)
@@ -761,14 +722,19 @@ class BoxHandler(BaseHTTPRequestHandler):
                 self.send_json(404, {"error": "not_found"})
                 return
             theme = (qs.get("theme", ["light"])[0] or "light").lower()
-            body = inject_prototype_theme(fpath.read_text(encoding="utf-8", errors="replace"), theme=theme).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "private, no-store")
-            self.end_headers()
-            if not head_only:
-                self.wfile.write(body)
+            pst = fpath.stat()
+            ck = (str(fpath), pst.st_mtime_ns, pst.st_size, theme)
+            hit = _PROTO_RESP_CACHE.get(ck)
+            if hit is None:
+                raw = inject_prototype_theme(fpath.read_text(encoding="utf-8", errors="replace"), theme=theme).encode("utf-8")
+                raw, gz, br = fast_cache.compress_variants(raw, min_size=512)
+                etag = f'W/"proto-{pst.st_mtime_ns:x}-{theme}"'
+                hit = _PROTO_RESP_CACHE.put(ck, (raw, gz, br, etag))
+            raw, gz, br, etag = hit
+            fast_cache.send_encoded_bytes(
+                self, HTTPStatus.OK, "text/html; charset=utf-8", raw, gz, br,
+                etag=etag, cache_control="private, no-cache", head_only=head_only,
+            )
             return
 
         if path.startswith("/media/"):
@@ -776,87 +742,58 @@ class BoxHandler(BaseHTTPRequestHandler):
                 self.send_json(401, {"error": "auth_required"})
                 return
             rel_media = path[len("/media/"):]
-            fpath = safe_resolve(PUBLISHED_DIR / "media", rel_media)
+            media_root = PUBLISHED_DIR / "media"
+            fpath = safe_resolve(media_root, rel_media)
             if not fpath:
                 if drive_proxy.serve_cold_media(self, rel_media, head_only=head_only):
                     return
                 self.send_json(404, {"error": "not_found"})
                 return
-            if ACCEL_PREFIX and fpath.suffix.lower() in ACCEL_EXTS:
-                ctype, _ = mimetypes.guess_type(str(fpath))
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", ctype or "application/octet-stream")
-                self.send_header("Cache-Control", "private, max-age=86400, stale-while-revalidate=604800")
-                self.send_header("X-Accel-Redirect", f"{ACCEL_PREFIX.rstrip('/')}/{quote(fpath.name)}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            self.serve_file(fpath, cache_control="private, max-age=86400, stale-while-revalidate=604800", head_only=head_only)
+            rel_norm = fpath.relative_to(media_root.resolve()).as_posix()
+            media_cc = "private, max-age=86400, stale-while-revalidate=604800"
+            if fpath.suffix.lower() in ACCEL_EXTS:
+                if fast_cache.try_serve_accel_or_sidecar(
+                    self, fpath, accel_prefix=ACCEL_PREFIX, accel_rel=rel_norm,
+                    cache_control=media_cc, head_only=head_only,
+                ):
+                    return
+            self.serve_file(fpath, cache_control=media_cc, head_only=head_only)
             return
 
-        if rss_routes.handle_get(
-            self, path, qs, head_only, RSS_TOKEN, PUBLISHED_DIR, WEB_DIR, ACCEL_PREFIX, load_manifest,
-            share_token=SHARE_TOKEN, session_secret=SESSION_SECRET, read_feedback=read_feedback,
-        ):
+        if rss_routes.handle_get(self, path, qs, head_only, RSS_TOKEN, PUBLISHED_DIR, WEB_DIR, ACCEL_PREFIX, load_manifest, share_token=SHARE_TOKEN, session_secret=SESSION_SECRET, read_feedback=read_feedback):
             return
-
-        if share_routes.handle_get(
-            self, path, qs, head_only, SHARE_TOKEN, PUBLISHED_DIR, WEB_DIR,
-            load_manifest, read_feedback, sign_session, COOKIE_NAME, COOKIE_PATH, GUEST_TTL,
-            data_dir=DATA_DIR, session_secret=SESSION_SECRET, sync_token=SYNC_TOKEN,
-        ):
+        if share_routes.handle_get(self, path, qs, head_only, SHARE_TOKEN, PUBLISHED_DIR, WEB_DIR, load_manifest, read_feedback, sign_session, COOKIE_NAME, COOKIE_PATH, GUEST_TTL, data_dir=DATA_DIR, session_secret=SESSION_SECRET, sync_token=SYNC_TOKEN, accel_prefix=ACCEL_PREFIX):
             return
-
         if deep_routes.handle_get(self, path, head_only, DATA_DIR, PUBLISHED_DIR):
             return
-
         if lab_routes.handle_get(self, path, head_only, DATA_DIR, PUBLISHED_DIR, WEB_DIR):
             return
-
         if rag_routes.handle_get(self, path, head_only, DATA_DIR, PUBLISHED_DIR, WEB_DIR):
             return
-
         if anthology_routes.handle_get(self, path, head_only, DATA_DIR, PUBLISHED_DIR, WEB_DIR, read_feedback=read_feedback):
             return
-
         if spark_routes.handle_get(self, path, qs, DATA_DIR, PUBLISHED_DIR, load_manifest, read_feedback, sync_token=SYNC_TOKEN):
             return
-
-        _hero_cov = latest_hero_cover(self.auth_role()) if path in ("", "/", "/index.html") else ""
-        if bundle_routes.handle_get(self, path, qs, head_only, WEB_DIR, hero_cover=_hero_cov):
+        if bundle_routes.handle_get(self, path, qs, head_only, WEB_DIR, hero_cover_fn=(lambda: latest_hero_cover(self.auth_role())) if path in ("", "/", "/index.html") else None):
             return
 
-        # Frontend static shell fallback (individual assets & icons; never serve raw .json from public WEB_DIR).
         rel = "index.html" if path in ("", "/") else path.lstrip("/")
         static_path = safe_resolve(WEB_DIR, rel)
         if static_path and static_path.suffix.lower() == ".json":
             self.send_json(404, {"error": "not_found"})
             return
         if not static_path:
-            if bundle_routes.handle_get(self, "/index.html", qs, head_only, WEB_DIR, hero_cover=latest_hero_cover(self.auth_role())):
+            if bundle_routes.handle_get(self, "/index.html", qs, head_only, WEB_DIR, hero_cover_fn=lambda: latest_hero_cover(self.auth_role())):
                 return
             static_path = WEB_DIR / "index.html"
         if static_path.name == "index.html":
             raw_html, etag = render_versioned_index()
-            if self._etag_matches(etag):
-                self.send_response(HTTPStatus.NOT_MODIFIED)
-                self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
-                return
-            want_gz = self.client_wants_gzip(brotli_handled=True)
-            body = gzip.compress(raw_html, compresslevel=6) if want_gz else raw_html
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            if want_gz:
-                self.send_header("Content-Encoding", "gzip")
-                self.send_header("Vary", "Accept-Encoding")
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if not head_only:
-                self.wfile.write(body)
+            gz_html = _INDEX_HTML_CACHE[2] if _INDEX_HTML_CACHE else b""
+            br_html = _INDEX_HTML_CACHE[3] if _INDEX_HTML_CACHE else b""
+            fast_cache.send_encoded_bytes(
+                self, HTTPStatus.OK, "text/html; charset=utf-8", raw_html, gz_html, br_html,
+                etag=etag, cache_control="no-cache", head_only=head_only,
+            )
             return
         has_ver = bool(qs.get("v"))
         if has_ver and static_path.suffix in (".js", ".css"):
@@ -895,10 +832,17 @@ class BoxHandler(BaseHTTPRequestHandler):
                 token = sign_session(int(now), granted_role)
                 secure_flag = "; Secure" if self.is_https() else ""
                 cookie = f"{COOKIE_NAME}={token}; Path={COOKIE_PATH}; Max-Age={ttl}; HttpOnly; SameSite=Lax{secure_flag}"
-                resp_payload: dict = {"ok": True, "role": granted_role}
                 if body.get("with_box") or qs.get("with_box", ["0"])[0] == "1":
-                    resp_payload["box"] = build_box_payload(slim=True, role=granted_role)
-                self.send_json(200, resp_payload, extra_headers={"Set-Cookie": cookie})
+                    box_raw, _, _, _ = _get_box_encoded(slim=True, role=granted_role)
+                    prefix = fast_cache.fast_dumps_bytes({"ok": True, "role": granted_role})[:-1]
+                    combined = prefix + b',"box":' + box_raw + b"}"
+                    combined, gz, br = fast_cache.compress_variants(combined, min_size=1024)
+                    fast_cache.send_encoded_bytes(
+                        self, HTTPStatus.OK, "application/json; charset=utf-8", combined, gz, br,
+                        extra_headers={"Set-Cookie": cookie}, cache_control="private, no-store",
+                    )
+                    return
+                self.send_json(200, {"ok": True, "role": granted_role}, extra_headers={"Set-Cookie": cookie})
                 return
             with RATE_LOCK:
                 LOGIN_FAILS.setdefault(ip, []).append(now)
@@ -959,17 +903,26 @@ class BoxHandler(BaseHTTPRequestHandler):
         self.send_json(404, {"error": "not_found"})
 
 
-class BoxHTTPServer(ThreadingHTTPServer):
-    # Prevent Linux TCP SYN drops (default backlog=5 causes 1s-14.5s stalls under HTTP/2 parallel bursts!)
-    request_queue_size = 256
-    daemon_threads = True
-    allow_reuse_address = True
+class BoxHTTPServer(fast_cache.PooledHTTPServer):
+    pass
+
+
+def _bg_startup_warmup() -> None:
+    for fn in (lambda: bundle_routes.prewarm_bundles(WEB_DIR), _get_manifest_state):
+        try:
+            fn()
+        except Exception:
+            pass
+    if os.environ.get("BOX_PRELOAD_RAG", "1").strip().lower() not in ("0", "false", "no"):
+        try:
+            rag_routes._get_index(DATA_DIR, PUBLISHED_DIR)
+        except Exception:
+            pass
 
 
 def main() -> int:
     PUBLISHED_DIR.mkdir(parents=True, exist_ok=True)
-    if os.environ.get("BOX_PRELOAD_RAG", "0").strip().lower() in ("1", "true", "yes"):
-        threading.Thread(target=rag_routes._get_index, args=(DATA_DIR, PUBLISHED_DIR), daemon=True).start()
+    threading.Thread(target=_bg_startup_warmup, daemon=True, name="box-warmup").start()
     server = BoxHTTPServer((HOST, PORT), BoxHandler)
     sys.stderr.write(f"[box] listening on http://{HOST}:{PORT} web={WEB_DIR} data={DATA_DIR}\n")
     try:

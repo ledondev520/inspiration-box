@@ -1,4 +1,4 @@
-/* Persistent Global Podcast Engine + Floating Mini Player + Autoplay Next + Private RSS Sheet. */
+/* Persistent Global Podcast Engine: 60fps GPU Progress Bar, Zero-Thrash State Sync, Hover/Detail Audio Prewarm & RSS Sheet. */
 (function () {
   const POS_KEY = "sbox_audio_pos_v1";
   const AUTO_KEY = "sbox_audio_autoplay_v1";
@@ -26,6 +26,12 @@
     return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
+  function mediaUrl(rel) {
+    if (window.SBoxPrefetch && window.SBoxPrefetch.mediaUrl) return window.SBoxPrefetch.mediaUrl(rel);
+    const clean = String(rel || "").trim().replace(/^\/+/, "").replace(/^media\//, "");
+    return clean ? "media/" + clean.split("/").filter(Boolean).map(encodeURIComponent).join("/") : "";
+  }
+
   function fmtTime(sec) {
     const n = Math.max(0, Math.floor(Number(sec) || 0));
     const h = Math.floor(n / 3600);
@@ -34,16 +40,20 @@
     return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
   }
 
+  let posMapCache = null;
   function loadPosMap() {
-    try { return JSON.parse(localStorage.getItem(POS_KEY) || "{}") || {}; } catch (_) { return {}; }
+    if (!posMapCache) {
+      try { posMapCache = JSON.parse(localStorage.getItem(POS_KEY) || "{}") || {}; } catch (_) { posMapCache = {}; }
+    }
+    return posMapCache;
   }
   function savePos(key, sec) {
-    try {
-      const m = loadPosMap();
-      if (sec <= 3) delete m[key];
-      else m[key] = Math.floor(sec);
-      localStorage.setItem(POS_KEY, JSON.stringify(m));
-    } catch (_) {}
+    const m = loadPosMap();
+    if (sec <= 3) delete m[key];
+    else m[key] = Math.floor(sec);
+    const flush = () => { try { localStorage.setItem(POS_KEY, JSON.stringify(m)); } catch (_) {} };
+    if (window.SBoxCache) window.SBoxCache.scheduleWrite("audio_pos", flush, 700);
+    else flush();
   }
 
   const audio = document.createElement("audio");
@@ -65,14 +75,15 @@
     if (!track || !track.file || isSaveData() || prewarmedKey === track.key) return;
     prewarmedKey = track.key;
     try {
-      preAudio.src = `media/${encodeURIComponent(track.file)}`;
+      preAudio.src = mediaUrl(track.file);
       preAudio.load();
     } catch (_) {}
   }
 
   const st = {
     queue: [],
-    current: null, // { key, runNumber, title, file, durationSec, driveUrl, poster }
+    byRun: new Map(),
+    current: null,
     role: "owner",
     autoplay: localStorage.getItem(AUTO_KEY) !== "0",
     speed: Number(localStorage.getItem(SPD_KEY) || "1") || 1,
@@ -80,14 +91,13 @@
     onToast: null,
     onShareEpisode: null,
     onPlayAudio: null,
-    detailBinding: null, // { key, item, playBtn, rangeEl, curEl, durEl, spdBtns, autoBtn }
+    detailBinding: null,
     rssCache: null,
     rssCacheRole: "",
   };
   if (!SPEEDS.includes(st.speed)) st.speed = 1;
   audio.playbackRate = st.speed;
 
-  // Mount persistent floating mini player DOM once
   const bar = document.createElement("div");
   bar.id = "mini-player";
   bar.className = "mini-player hidden";
@@ -125,14 +135,46 @@
     close: bar.querySelector("#mp-close"),
   };
 
-  function syncCardBadges() {
-    const activeRun = (st.current && !audio.paused) ? st.current.runNumber : null;
-    document.querySelectorAll("button[data-play-run]").forEach((btn) => {
-      const rn = Number(btn.dataset.playRun);
-      const isPlaying = activeRun !== null && rn === activeRun;
-      btn.classList.toggle("playing", isPlaying);
-      btn.innerHTML = svg(isPlaying ? "pause" : "audio", 16);
+  let lastCardPlayingRun = null;
+  let lastMpPlaying = null;
+  let lastMpKey = "";
+  let lastTimeTxt = "";
+
+  function updateCardPlayBtn(rn, playing) {
+    if (rn === null || rn === undefined) return;
+    document.querySelectorAll(`button[data-play-run="${rn}"]`).forEach((btn) => {
+      btn.classList.toggle("playing", playing);
+      btn.innerHTML = svg(playing ? "pause" : "audio", 16);
     });
+  }
+
+  function syncCardBadges(forceAll) {
+    const activeRun = (st.current && !audio.paused) ? st.current.runNumber : null;
+    if (!forceAll && activeRun === lastCardPlayingRun) return;
+    if (lastCardPlayingRun !== null && lastCardPlayingRun !== activeRun) {
+      updateCardPlayBtn(lastCardPlayingRun, false);
+    }
+    if (activeRun !== null) {
+      updateCardPlayBtn(activeRun, true);
+    } else if (forceAll) {
+      document.querySelectorAll("button[data-play-run].playing").forEach((btn) => {
+        btn.classList.remove("playing");
+        btn.innerHTML = svg("audio", 16);
+      });
+    }
+    lastCardPlayingRun = activeRun;
+  }
+
+  function syncDetailProgressOnly() {
+    const b = st.detailBinding;
+    if (!b || !st.current || st.current.key !== b.key) return;
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (b.item.durationSec || 0);
+    const cur = audio.currentTime || 0;
+    const curTxt = fmtTime(cur);
+    if (b._lastCur !== curTxt) { b._lastCur = curTxt; b.curEl.textContent = curTxt; }
+    const durTxt = fmtTime(dur);
+    if (b._lastDur !== durTxt) { b._lastDur = durTxt; b.durEl.textContent = durTxt; b.rangeEl.max = String(Math.max(1, Math.round(dur))); }
+    b.rangeEl.value = String(Math.min(Math.round(dur || 1), Math.round(cur)));
   }
 
   function syncDetailUI() {
@@ -140,36 +182,62 @@
     if (!b) return;
     const isCur = Boolean(st.current && st.current.key === b.key);
     const playing = isCur && !audio.paused;
-    b.playBtn.innerHTML = svg(playing ? "pause" : "play", 18);
-    b.playBtn.setAttribute("aria-label", playing ? "暂停播客" : "播放播客");
+    if (b._lastPlaying !== playing) {
+      b._lastPlaying = playing;
+      b.playBtn.innerHTML = svg(playing ? "pause" : "play", 18);
+      b.playBtn.setAttribute("aria-label", playing ? "暂停播客" : "播放播客");
+    }
     const dur = isCur && Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (b.item.durationSec || 0);
     const cur = isCur ? (audio.currentTime || 0) : (loadPosMap()[b.key] || 0);
     b.curEl.textContent = fmtTime(cur);
     b.durEl.textContent = fmtTime(dur);
     b.rangeEl.max = String(Math.max(1, Math.round(dur)));
     b.rangeEl.value = String(Math.min(Math.round(dur || 1), Math.round(cur)));
+    b._lastCur = b.curEl.textContent;
+    b._lastDur = b.durEl.textContent;
     b.spdBtns.forEach((btn) => btn.classList.toggle("active", Number(btn.dataset.spd) === st.speed));
     b.autoBtn.classList.toggle("active", st.autoplay);
   }
 
-  function syncMiniUI() {
+  // Hot path called at ~4Hz on timeupdate: ZERO innerHTML writes, ZERO querySelectorAll, GPU transform only
+  function syncProgressUI() {
+    const cur = st.current;
+    if (!cur) return;
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (cur.durationSec || 0);
+    const ct = audio.currentTime || 0;
+    const ratio = dur > 0 ? Math.max(0, Math.min(1, ct / dur)) : 0;
+    mp.fill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+    const tTxt = `${fmtTime(ct)} / ${fmtTime(dur)}`;
+    if (tTxt !== lastTimeTxt) { lastTimeTxt = tTxt; mp.time.textContent = tTxt; }
+    syncDetailProgressOnly();
+  }
+
+  function syncMiniUI(forceCardScan) {
     const cur = st.current;
     const visible = Boolean(cur);
     bar.classList.toggle("hidden", !visible);
     document.body.classList.toggle("has-mini-player", visible);
-    if (!cur) { syncCardBadges(); syncDetailUI(); return; }
-
-    mp.tag.textContent = cur.runNumber > 0 ? `#${String(cur.runNumber).padStart(2, "0")}` : "半程";
-    mp.title.textContent = cur.title;
-    mp.play.innerHTML = svg(audio.paused ? "play" : "pause", 17);
+    if (!cur) {
+      lastMpKey = "";
+      lastMpPlaying = null;
+      syncCardBadges(Boolean(forceCardScan));
+      syncDetailUI();
+      return;
+    }
+    if (lastMpKey !== cur.key) {
+      lastMpKey = cur.key;
+      mp.tag.textContent = cur.runNumber > 0 ? `#${String(cur.runNumber).padStart(2, "0")}` : "半程";
+      mp.title.textContent = cur.title;
+    }
+    const isPlaying = !audio.paused;
+    if (lastMpPlaying !== isPlaying) {
+      lastMpPlaying = isPlaying;
+      mp.play.innerHTML = svg(isPlaying ? "pause" : "play", 17);
+    }
     mp.auto.classList.toggle("active", st.autoplay);
     mp.spd.textContent = `${st.speed}x`;
-    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (cur.durationSec || 0);
-    const ct = audio.currentTime || 0;
-    const pct = dur > 0 ? Math.min(100, (ct / dur) * 100) : 0;
-    mp.fill.style.width = `${pct.toFixed(1)}%`;
-    mp.time.textContent = `${fmtTime(ct)} / ${fmtTime(dur)}`;
-    syncCardBadges();
+    syncProgressUI();
+    syncCardBadges(Boolean(forceCardScan));
     syncDetailUI();
   }
 
@@ -180,22 +248,18 @@
     if (dur <= 0) return;
     const pos = Math.max(0, Math.min(dur, Number(audio.currentTime) || 0));
     const rate = Number(audio.playbackRate) || st.speed || 1;
-    try {
-      navigator.mediaSession.setPositionState({ duration: dur, playbackRate: rate, position: pos });
-    } catch (_) {}
+    try { navigator.mediaSession.setPositionState({ duration: dur, playbackRate: rate, position: pos }); } catch (_) {}
   }
 
   function buildMediaArtwork(track) {
     const list = [];
     const fallbackWebp = new URL("podcast-cover.webp", location.href).href;
-    const fallbackPng = new URL("podcast-cover.png", location.href).href;
     if (track && track.poster) {
       const pUrl = new URL(track.poster, location.href).href;
       const mime = /\.webp$/i.test(track.poster) ? "image/webp" : /\.jpe?g$/i.test(track.poster) ? "image/jpeg" : "image/png";
       list.push({ src: pUrl, sizes: "1280x720", type: mime });
     }
     list.push({ src: fallbackWebp, sizes: "640x640", type: "image/webp" });
-    list.push({ src: fallbackPng, sizes: "1400x1400", type: "image/png" });
     return list;
   }
 
@@ -223,7 +287,7 @@
         } else {
           audio.currentTime = target;
         }
-        syncMiniUI();
+        syncProgressUI();
         syncPositionState();
       });
       navigator.mediaSession.setActionHandler("nexttrack", () => playNext(true));
@@ -241,7 +305,7 @@
     if (!track || !track.file) return;
     const same = st.current && st.current.key === track.key;
     st.current = track;
-    const targetSrc = `media/${encodeURIComponent(track.file)}`;
+    const targetSrc = mediaUrl(track.file);
     if (!same || !audio.src || !audio.src.endsWith(targetSrc)) {
       audio.src = targetSrc;
       audio.playbackRate = st.speed;
@@ -274,15 +338,20 @@
   }
 
   function playRun(runNumber) {
-    const tr = st.queue.find((x) => x.runNumber === Number(runNumber));
+    const tr = st.byRun.get(Number(runNumber));
     if (tr) togglePlayTrack(tr);
+  }
+
+  function prewarmRun(runNumber) {
+    const tr = st.byRun.get(Number(runNumber));
+    if (tr && (!st.current || st.current.key !== tr.key)) prewarmAudioTrack(tr);
   }
 
   function seekBy(delta) {
     if (!st.current) return;
     const dur = Number.isFinite(audio.duration) ? audio.duration : (st.current.durationSec || 0);
     audio.currentTime = Math.max(0, Math.min(dur || 1e9, (audio.currentTime || 0) + delta));
-    syncMiniUI();
+    syncProgressUI();
   }
 
   function setSpeed(spd) {
@@ -302,8 +371,7 @@
   function playNext(manual) {
     if (!st.queue.length || !st.current) return;
     const idx = st.queue.findIndex((x) => x.key === st.current.key);
-    const nextIdx = idx >= 0 ? (idx + 1) % st.queue.length : 0;
-    const nxt = st.queue[nextIdx];
+    const nxt = st.queue[idx >= 0 ? (idx + 1) % st.queue.length : 0];
     if (!nxt) return;
     loadTrack(nxt, true);
     if (st.onToast) st.onToast(`${manual ? "切到" : "自动连播"} #${String(nxt.runNumber).padStart(2, "0")}`);
@@ -312,8 +380,7 @@
   function playPrev() {
     if (!st.queue.length || !st.current) return;
     const idx = st.queue.findIndex((x) => x.key === st.current.key);
-    const prevIdx = idx >= 0 ? (idx - 1 + st.queue.length) % st.queue.length : 0;
-    const prev = st.queue[prevIdx];
+    const prev = st.queue[idx >= 0 ? (idx - 1 + st.queue.length) % st.queue.length : 0];
     if (prev) loadTrack(prev, true);
   }
 
@@ -325,13 +392,13 @@
     if ("mediaSession" in navigator) {
       try { navigator.mediaSession.playbackState = "none"; } catch (_) {}
     }
-    syncMiniUI();
+    syncMiniUI(true);
   }
 
   let lastSaveTs = 0;
   let lastPosStateTs = 0;
   audio.addEventListener("timeupdate", () => {
-    syncMiniUI();
+    syncProgressUI();
     const now = Date.now();
     if (st.current && now - lastSaveTs > 4000) {
       lastSaveTs = now;
@@ -365,7 +432,7 @@
     syncPositionState();
   });
   audio.addEventListener("loadedmetadata", () => { syncMiniUI(); syncPositionState(); });
-  audio.addEventListener("seeked", () => { syncMiniUI(); syncPositionState(); });
+  audio.addEventListener("seeked", () => { syncProgressUI(); syncPositionState(); });
   audio.addEventListener("ratechange", () => { syncPositionState(); });
   audio.addEventListener("ended", () => {
     if (st.current) savePos(st.current.key, 0);
@@ -389,11 +456,12 @@
     const rect = mp.track.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
     audio.currentTime = ratio * audio.duration;
-    syncMiniUI();
+    syncProgressUI();
   });
 
   function setQueue(items, midterm) {
     const q = [];
+    const byRun = new Map();
     if (midterm && midterm.audio && midterm.audio.file) {
       q.push({
         key: "midterm",
@@ -408,19 +476,22 @@
     for (const it of sorted) {
       if (it.audio && it.audio.file) {
         const v = it.visual || {};
-        q.push({
+        const tr = {
           key: `r${it.run_number}`,
           runNumber: Number(it.run_number),
           title: v.short_title || it.topic || `第 ${it.run_number} 期`,
           file: it.audio.file,
           durationSec: Number(it.audio.duration_sec) || 0,
           driveUrl: it.audio.drive_url || "",
-          poster: (it.video && it.video.poster) ? `media/${encodeURIComponent(it.video.poster)}` : "",
-        });
+          poster: (it.video && it.video.poster) ? mediaUrl(it.video.poster) : (it.cover ? mediaUrl(it.cover) : ""),
+        };
+        q.push(tr);
+        byRun.set(tr.runNumber, tr);
       }
     }
     st.queue = q;
-    syncCardBadges();
+    st.byRun = byRun;
+    syncCardBadges(true);
   }
 
   function mountDetailCard(it, opts) {
@@ -431,7 +502,7 @@
       file: it.audio.file,
       durationSec: Number(it.audio.duration_sec) || 0,
       driveUrl: it.audio.drive_url || "",
-      poster: (it.video && it.video.poster) ? `media/${encodeURIComponent(it.video.poster)}` : "",
+      poster: (it.video && it.video.poster) ? mediaUrl(it.video.poster) : (it.cover ? mediaUrl(it.cover) : ""),
     };
     const showShare = Boolean(opts && opts.canShare && st.onShareEpisode);
     const sec = document.createElement("section");
@@ -474,12 +545,12 @@
 
     st.detailBinding = { key: track.key, item: track, playBtn, rangeEl, curEl, durEl, spdBtns, autoBtn };
 
-    // Prewarm audio metadata on detail open (lightweight ~16-32KB header) so Play starts immediately without an extra cross-ocean RTT
-    if (!st.current && !isSaveData()) {
-      const src = `media/${encodeURIComponent(track.file)}`;
-      if (!audio.src || !audio.src.endsWith(src)) {
-        audio.src = src;
-        audio.preload = "metadata";
+    if (!isSaveData()) {
+      const src = mediaUrl(track.file);
+      if (!st.current) {
+        if (!audio.src || !audio.src.endsWith(src)) { audio.src = src; audio.preload = "metadata"; }
+      } else if (st.current.key !== track.key && audio.paused) {
+        prewarmAudioTrack(track);
       }
     }
 
@@ -492,7 +563,7 @@
       const val = Number(rangeEl.value) || 0;
       if (!st.current || st.current.key !== track.key) loadTrack(track, false);
       try { audio.currentTime = val; } catch (_) {}
-      syncMiniUI();
+      syncProgressUI();
     });
     spdBtns.forEach((btn) => btn.addEventListener("click", () => setSpeed(Number(btn.dataset.spd))));
     autoBtn.addEventListener("click", toggleAutoplay);
@@ -603,6 +674,7 @@
     mountDetailCard,
     clearDetailBinding,
     playRun,
+    prewarmRun,
     pause: () => audio.pause(),
     isPlayingRun: (rn) => Boolean(st.current && !audio.paused && st.current.runNumber === Number(rn)),
     openRssSheet,

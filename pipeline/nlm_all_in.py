@@ -17,6 +17,7 @@ Launches ALL verified NotebookLM Ultra capabilities concurrently on a single not
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import io
 import json
@@ -26,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -520,20 +522,39 @@ def main() -> int:
             results["artifacts"]["data_table"] = {"ok": True, "path": str(csv_path), "note": note_fb}
             results["errors"].pop("data_table", None)
 
-    # 3. Unified concurrent poll loop; download each artifact as soon as it finishes
+    # 3. Unified concurrent poll loop; download/postprocess artifacts in parallel while polling remaining jobs
     is_cinematic = prof["video_mode"] == "cinematic" and "video" in pending
     max_wait = args.max_wait or (2700 if is_cinematic else 1200)
     poll_start = time.monotonic()
+    results_lock = threading.Lock()
+
+    def _faststart_mp4(mp4_path: Path) -> None:
+        try:
+            sdir = str(Path(__file__).resolve().parent)
+            if sdir not in sys.path:
+                sys.path.insert(0, sdir)
+            import publish_precompute  # type: ignore
+            publish_precompute.ensure_mp4_faststart(mp4_path)
+        except Exception:
+            pass
+
+    def _set_art(key: str, val: dict[str, Any], err_msg: str | None = None, url_kv: tuple[str, str] | None = None) -> None:
+        with results_lock:
+            results["artifacts"][key] = val
+            if err_msg is not None:
+                results["errors"][key] = err_msg
+            if url_kv is not None and url_kv[1]:
+                results["urls"][url_kv[0]] = url_kv[1]
 
     def collect_one(key: str, aid: str) -> None:
         if key == "infographic":
             dst = BOX_FOLDER / "图卡" / f"{tag}-01-NotebookLM竖屏信息图.png"
             rc, out, err = run_cmd(["notebooklm", "download", "infographic", "-n", nb_id, "-a", aid, "--force", str(dst)], timeout=120)
             if rc == 0 and dst.is_file():
-                results["artifacts"][key] = {"ok": True, "id": aid, "path": str(dst), "bytes": dst.stat().st_size}
+                _set_art(key, {"ok": True, "id": aid, "path": str(dst), "bytes": dst.stat().st_size})
             else:
-                results["errors"][key] = (err or out)[:240]
-                results["artifacts"][key] = {"ok": False, "id": aid, "error": results["errors"][key]}
+                em = (err or out)[:240]
+                _set_art(key, {"ok": False, "id": aid, "error": em}, err_msg=em)
 
         elif key == "slide_deck":
             pdf_dst = BOX_FOLDER / "图卡" / f"{tag}-NotebookLM幻灯片.pdf"
@@ -542,14 +563,16 @@ def main() -> int:
             rc_pptx, _, err_pptx = run_cmd(["notebooklm", "download", "slide-deck", "-n", nb_id, "-a", aid, "--format", "pptx", "--force", str(pptx_dst)], timeout=150)
             previews = render_pdf_previews(pdf_dst, tag, BOX_FOLDER / "图卡") if (rc_pdf == 0 and pdf_dst.is_file()) else []
             ok_any = (rc_pdf == 0 and pdf_dst.is_file()) or (rc_pptx == 0 and pptx_dst.is_file())
-            results["artifacts"][key] = {
-                "ok": ok_any, "id": aid,
-                "pdf": str(pdf_dst) if pdf_dst.is_file() else "",
-                "pptx": str(pptx_dst) if pptx_dst.is_file() else "",
-                "previews": previews,
-            }
-            if not ok_any:
-                results["errors"][key] = f"pdf={err_pdf[:100]} pptx={err_pptx[:100]}"
+            _set_art(
+                key,
+                {
+                    "ok": ok_any, "id": aid,
+                    "pdf": str(pdf_dst) if pdf_dst.is_file() else "",
+                    "pptx": str(pptx_dst) if pptx_dst.is_file() else "",
+                    "previews": previews,
+                },
+                err_msg=(None if ok_any else f"pdf={err_pdf[:100]} pptx={err_pptx[:100]}"),
+            )
 
         elif key == "audio":
             mp3_dst = BOX_FOLDER / "音频" / f"{tag}-{slug}-播客.mp3"
@@ -562,15 +585,17 @@ def main() -> int:
                     rc2, _, err2 = run_cmd([ffmpeg, "-y", "-i", str(raw_audio), "-vn", "-ac", "1", "-ar", "24000", "-codec:a", "libmp3lame", "-b:a", "64k", str(mp3_dst)], timeout=180)
                     if rc2 == 0 and mp3_dst.is_file():
                         durl = upload_drive(mp3_dst, mp3_dst.name)
-                        if durl:
-                            results["urls"]["audio_drive"] = durl
-                        results["artifacts"][key] = {"ok": True, "id": aid, "format": prof["audio_format"], "path": str(mp3_dst), "bytes": mp3_dst.stat().st_size, "drive_url": durl}
+                        _set_art(
+                            key,
+                            {"ok": True, "id": aid, "format": prof["audio_format"], "path": str(mp3_dst), "bytes": mp3_dst.stat().st_size, "drive_url": durl},
+                            url_kv=("audio_drive", durl),
+                        )
                     else:
-                        results["errors"][key] = f"ffmpeg failed: {err2[:180]}"
-                        results["artifacts"][key] = {"ok": False, "id": aid, "error": results["errors"][key]}
+                        em = f"ffmpeg failed: {err2[:180]}"
+                        _set_art(key, {"ok": False, "id": aid, "error": em}, err_msg=em)
                 else:
-                    results["errors"][key] = (err or out or "download empty")[:240]
-                    results["artifacts"][key] = {"ok": False, "id": aid, "error": results["errors"][key]}
+                    em = (err or out or "download empty")[:240]
+                    _set_art(key, {"ok": False, "id": aid, "error": em}, err_msg=em)
             finally:
                 raw_audio.unlink(missing_ok=True)
 
@@ -578,13 +603,16 @@ def main() -> int:
             mp4_dst = BOX_FOLDER / "视频" / f"{tag}-video.mp4"
             rc, out, err = run_cmd(["notebooklm", "download", "video", "-n", nb_id, "-a", aid, "--force", str(mp4_dst)], timeout=300)
             if rc == 0 and mp4_dst.is_file() and mp4_dst.stat().st_size > 4096:
+                _faststart_mp4(mp4_dst)
                 durl = upload_drive(mp4_dst, f"{tag}-video.mp4")
-                if durl:
-                    results["urls"]["video_drive"] = durl
-                results["artifacts"][key] = {"ok": True, "id": aid, "mode": prof["video_mode"], "path": str(mp4_dst), "bytes": mp4_dst.stat().st_size, "drive_url": durl}
+                _set_art(
+                    key,
+                    {"ok": True, "id": aid, "mode": prof["video_mode"], "path": str(mp4_dst), "bytes": mp4_dst.stat().st_size, "drive_url": durl},
+                    url_kv=("video_drive", durl),
+                )
             else:
-                results["errors"][key] = (err or out or "video download failed")[:240]
-                results["artifacts"][key] = {"ok": False, "id": aid, "error": results["errors"][key]}
+                em = (err or out or "video download failed")[:240]
+                _set_art(key, {"ok": False, "id": aid, "error": em}, err_msg=em)
 
         elif key == "flashcards":
             dst = BOX_FOLDER / "题库" / f"{tag}-flashcards.json"
@@ -594,10 +622,10 @@ def main() -> int:
                     n_cards = len((json.loads(dst.read_text(encoding="utf-8")) or {}).get("cards", []))
                 except Exception:
                     n_cards = 0
-                results["artifacts"][key] = {"ok": True, "id": aid, "path": str(dst), "count": n_cards}
+                _set_art(key, {"ok": True, "id": aid, "path": str(dst), "count": n_cards})
             else:
-                results["errors"][key] = (err or out)[:240]
-                results["artifacts"][key] = {"ok": False, "id": aid, "error": results["errors"][key]}
+                em = (err or out)[:240]
+                _set_art(key, {"ok": False, "id": aid, "error": em}, err_msg=em)
 
         elif key == "quiz":
             dst = BOX_FOLDER / "题库" / f"{tag}-quiz.json"
@@ -607,10 +635,10 @@ def main() -> int:
                     n_q = len((json.loads(dst.read_text(encoding="utf-8")) or {}).get("questions", []))
                 except Exception:
                     n_q = 0
-                results["artifacts"][key] = {"ok": True, "id": aid, "path": str(dst), "count": n_q}
+                _set_art(key, {"ok": True, "id": aid, "path": str(dst), "count": n_q})
             else:
-                results["errors"][key] = (err or out)[:240]
-                results["artifacts"][key] = {"ok": False, "id": aid, "error": results["errors"][key]}
+                em = (err or out)[:240]
+                _set_art(key, {"ok": False, "id": aid, "error": em}, err_msg=em)
 
         elif key == "report":
             md_dst = BOX_FOLDER / "素材" / f"{tag}-NotebookLM报告.md"
@@ -626,13 +654,16 @@ def main() -> int:
                 m_doc = re.search(r"https://docs\.google\.com/document/d/[a-zA-Z0-9_-]+", ex_raw)
                 if m_doc:
                     docs_url = m_doc.group(0)
-                    results["urls"]["docs_url"] = docs_url
-            results["artifacts"][key] = {
-                "ok": (rc == 0 and md_dst.is_file()) or bool(docs_url),
-                "id": aid, "format": prof["report_format"],
-                "path": str(md_dst) if md_dst.is_file() else "",
-                "docs_url": docs_url,
-            }
+            _set_art(
+                key,
+                {
+                    "ok": (rc == 0 and md_dst.is_file()) or bool(docs_url),
+                    "id": aid, "format": prof["report_format"],
+                    "path": str(md_dst) if md_dst.is_file() else "",
+                    "docs_url": docs_url,
+                },
+                url_kv=("docs_url", docs_url),
+            )
 
         elif key == "data_table":
             csv_dst = BOX_FOLDER / "素材" / f"{tag}-NotebookLM对照表.csv"
@@ -647,38 +678,45 @@ def main() -> int:
                     m_sh = re.search(r"https://docs\.google\.com/spreadsheets/d/[a-zA-Z0-9_-]+", out_ex)
                     if m_sh:
                         sheets_url = m_sh.group(0)
-                        results["urls"]["sheets_url"] = sheets_url
-                results["artifacts"][key] = {"ok": True, "id": aid, "path": str(csv_dst), "sheets_url": sheets_url}
+                _set_art(key, {"ok": True, "id": aid, "path": str(csv_dst), "sheets_url": sheets_url}, url_kv=("sheets_url", sheets_url))
             else:
                 ok_fb, note_fb = extract_csv_via_ask(nb_id, csv_dst)
-                results["artifacts"][key] = {"ok": ok_fb, "id": aid, "path": str(csv_dst) if ok_fb else "", "note": note_fb}
+                _set_art(key, {"ok": ok_fb, "id": aid, "path": str(csv_dst) if ok_fb else "", "note": note_fb})
 
-    while pending and (time.monotonic() - poll_start) < max_wait:
-        time.sleep(12)
-        rc_ls, out_ls, _ = run_cmd(["notebooklm", "artifact", "list", "-n", nb_id, "--json"], timeout=45)
-        if rc_ls != 0:
-            continue
-        ls_data = parse_json_maybe(out_ls) or {}
-        by_id = {str(a.get("id")): a for a in (ls_data.get("artifacts") or []) if isinstance(a, dict)}
-        for key in list(pending.keys()):
-            aid = pending[key]
-            art = by_id.get(aid)
-            if not art:
+    with ThreadPoolExecutor(max_workers=3) as collect_pool:
+        collect_futs = []
+        while pending and (time.monotonic() - poll_start) < max_wait:
+            time.sleep(12)
+            rc_ls, out_ls, _ = run_cmd(["notebooklm", "artifact", "list", "-n", nb_id, "--json"], timeout=45)
+            if rc_ls != 0:
                 continue
-            st = str(art.get("status", "")).lower()
-            st_id = art.get("status_id")
-            if st == "completed" or st_id == 3:
-                pending.pop(key, None)
-                collect_one(key, aid)
-            elif st in ("failed", "error", "cancelled") or st_id in (4, 5):
-                pending.pop(key, None)
-                if key == "data_table":
-                    csv_dst = BOX_FOLDER / "素材" / f"{tag}-NotebookLM对照表.csv"
-                    ok_fb, note_fb = extract_csv_via_ask(nb_id, csv_dst)
-                    results["artifacts"][key] = {"ok": ok_fb, "id": aid, "path": str(csv_dst) if ok_fb else "", "note": note_fb}
-                else:
-                    results["errors"][key] = f"server status={st} (id={st_id})"
-                    results["artifacts"][key] = {"ok": False, "id": aid, "error": results["errors"][key]}
+            ls_data = parse_json_maybe(out_ls) or {}
+            by_id = {str(a.get("id")): a for a in (ls_data.get("artifacts") or []) if isinstance(a, dict)}
+            for key in list(pending.keys()):
+                aid = pending[key]
+                art = by_id.get(aid)
+                if not art:
+                    continue
+                st = str(art.get("status", "")).lower()
+                st_id = art.get("status_id")
+                if st == "completed" or st_id == 3:
+                    pending.pop(key, None)
+                    collect_futs.append((key, collect_pool.submit(collect_one, key, aid)))
+                elif st in ("failed", "error", "cancelled") or st_id in (4, 5):
+                    pending.pop(key, None)
+                    if key == "data_table":
+                        csv_dst = BOX_FOLDER / "素材" / f"{tag}-NotebookLM对照表.csv"
+                        ok_fb, note_fb = extract_csv_via_ask(nb_id, csv_dst)
+                        _set_art(key, {"ok": ok_fb, "id": aid, "path": str(csv_dst) if ok_fb else "", "note": note_fb})
+                    else:
+                        em = f"server status={st} (id={st_id})"
+                        _set_art(key, {"ok": False, "id": aid, "error": em}, err_msg=em)
+        for key, fut in collect_futs:
+            try:
+                fut.result()
+            except Exception as exc:
+                em = f"collect_one failed: {str(exc)[:180]}"
+                _set_art(key, {"ok": False, "error": em}, err_msg=em)
 
     # Handle any remaining timeouts cleanly
     for key, aid in list(pending.items()):

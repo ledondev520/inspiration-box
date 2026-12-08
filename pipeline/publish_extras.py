@@ -15,6 +15,8 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
+import publish_precompute  # type: ignore
+
 SLIDE_PREVIEW_RE = re.compile(r"幻灯片第\d+页")
 FLOW_TAG_RE = re.compile(r"(?:^|[-_])flow(?:[-_.]|$)", re.IGNORECASE)
 MAX_SLIDE_PAGES = 40
@@ -140,45 +142,49 @@ def _render_pdf_to_cache(pdf_path: Path, run_num: int, cache_dir: Path) -> list[
         return out_paths
 
 
-def stage_image_fast(src: Path, media_dir: Path, stem: str, copy_if_changed) -> str:
-    """Convert >40KB PNG/JPEG images to fast mobile WebP (720px covers, 1280px detail art) while leaving sources untouched."""
+def stage_image_fast(
+    src: Path,
+    media_dir: Path,
+    stem: str,
+    copy_if_changed,
+    *,
+    max_px_override: int = 0,
+    quality_override: int = 0,
+) -> str:
+    """Convert >40KB PNG/JPEG images to fast mobile WebP (540px posters, 720px covers, 1280px detail art) while leaving sources untouched."""
     cwebp = shutil.which("cwebp")
     sips = shutil.which("sips")
     ffmpeg = shutil.which("ffmpeg")
     st = src.stat()
     is_cover = "-flow-img-" in stem
-    max_px = 720 if is_cover else 1280
-    q_val = "76" if is_cover else "80"
-    if (cwebp or ffmpeg) and st.st_size > 40_000 and src.suffix.lower() in (".png", ".jpg", ".jpeg"):
+    is_poster = stem.endswith("-poster")
+    max_px = max_px_override or (540 if is_poster else (720 if is_cover else 1280))
+    q_val = str(quality_override or (75 if is_poster else (76 if is_cover else 80)))
+    min_convert_bytes = 12_000 if is_poster else 40_000
+    if (cwebp or ffmpeg) and st.st_size > min_convert_bytes and src.suffix.lower() in (".png", ".jpg", ".jpeg"):
         out_name = f"{stem}.webp"
         dst = media_dir / out_name
         if dst.is_file() and int(dst.stat().st_mtime) == int(st.st_mtime) and dst.stat().st_size > 1024:
             if (dst.stat().st_mode & 0o777) != 0o644:
                 os.chmod(dst, 0o644)
             return out_name
+        iw, ih = publish_precompute.image_dimensions(src)
         with tempfile.TemporaryDirectory() as td:
             inp = src
-            if sips and st.st_size > 180_000:
+            if sips and (st.st_size > 180_000 or (max(iw, ih) > max_px)):
                 resized = Path(td) / "res.png"
                 r_s = subprocess.run([sips, "-Z", str(max_px), str(src), "--out", str(resized)], capture_output=True, timeout=30)
                 if r_s.returncode == 0 and resized.is_file():
                     inp = resized
             tmp_w = dst.with_suffix(".tmp.webp")
             if cwebp:
-                cmd_w = [cwebp, "-quiet", "-q", q_val, "-m", "4", str(inp), "-o", str(tmp_w)]
-                if not sips and st.st_size > 180_000:
-                    resize_args = ["-resize", str(max_px), "0"]
-                    try:
-                        from PIL import Image  # type: ignore
-                        with Image.open(inp) as im_sz:
-                            iw, ih = im_sz.size
-                        if max(iw, ih) <= max_px:
-                            resize_args = []
-                        elif ih > iw:
-                            resize_args = ["-resize", "0", str(max_px)]
-                    except Exception:
-                        pass
-                    cmd_w = [cwebp, "-quiet", "-q", q_val, "-m", "4", *resize_args, str(inp), "-o", str(tmp_w)]
+                resize_args: list[str] = []
+                if not sips and (max(iw, ih) > max_px or (iw == 0 and st.st_size > 180_000)):
+                    if iw > 0 and ih > iw:
+                        resize_args = ["-resize", "0", str(max_px)]
+                    else:
+                        resize_args = ["-resize", str(max_px), "0"]
+                cmd_w = [cwebp, "-quiet", "-q", q_val, "-m", "4", *resize_args, str(inp), "-o", str(tmp_w)]
                 r_w = subprocess.run(cmd_w, capture_output=True, timeout=45)
             else:
                 r_w = subprocess.run(
@@ -195,7 +201,7 @@ def stage_image_fast(src: Path, media_dir: Path, stem: str, copy_if_changed) -> 
         out_name = f"{stem}.jpg"
         dst = media_dir / out_name
         if not dst.is_file() or int(dst.stat().st_mtime) < int(st.st_mtime):
-            subprocess.run([sips, "-Z", "1280", "-s", "format", "jpeg", "-s", "formatOptions", "80", str(src), "--out", str(dst)], capture_output=True, timeout=30)
+            subprocess.run([sips, "-Z", str(max_px), "-s", "format", "jpeg", "-s", "formatOptions", "80", str(src), "--out", str(dst)], capture_output=True, timeout=30)
             if dst.is_file():
                 os.chmod(dst, 0o644)
                 os.utime(dst, (st.st_atime, st.st_mtime))
@@ -345,6 +351,9 @@ def stage_flow_media_for_item(
     cold_index: dict | None = None,
     cold_updates: dict | None = None,
     cache_dir: Path | None = None,
+    img_candidates: list[Path] | None = None,
+    vid_candidates: list[Path] | None = None,
+    skip_cold_copy: bool = False,
 ) -> dict | None:
     """Collect Flow / Omni 1.2 / Veo 3.1 concept images & videos for a run without colliding with primary media."""
     tag = f"r{run_num:02d}"
@@ -353,18 +362,22 @@ def stage_flow_media_for_item(
     c_index = cold_index if isinstance(cold_index, dict) else {}
     c_dir = cache_dir or (media_dir.parent.parent / "box-media-cache")
 
-    img_dir = box_folder / "图卡"
-    vid_dir = box_folder / "视频"
-    flow_imgs: list[Path] = []
-    if img_dir.is_dir():
-        for p in sorted(img_dir.iterdir()):
-            if p.is_file() and tag in p.name.lower() and is_flow_asset(p) and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
-                flow_imgs.append(p)
-    flow_vids: list[Path] = []
-    if vid_dir.is_dir():
-        for p in sorted(vid_dir.iterdir()):
-            if p.is_file() and tag in p.name.lower() and is_flow_asset(p) and p.suffix.lower() == ".mp4":
-                flow_vids.append(p)
+    if img_candidates is not None:
+        flow_imgs = [p for p in img_candidates if is_flow_asset(p) and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
+    else:
+        img_dir = box_folder / "图卡"
+        flow_imgs = [
+            p for p in (sorted(img_dir.iterdir()) if img_dir.is_dir() else [])
+            if p.is_file() and tag in p.name.lower() and is_flow_asset(p) and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+        ]
+    if vid_candidates is not None:
+        flow_vids = [p for p in vid_candidates if is_flow_asset(p) and p.suffix.lower() == ".mp4"]
+    else:
+        vid_dir = box_folder / "视频"
+        flow_vids = [
+            p for p in (sorted(vid_dir.iterdir()) if vid_dir.is_dir() else [])
+            if p.is_file() and tag in p.name.lower() and is_flow_asset(p) and p.suffix.lower() == ".mp4"
+        ]
 
     cold_vid_key = ""
     if not flow_vids:
@@ -391,12 +404,20 @@ def stage_flow_media_for_item(
         # Prefer omni12 over legacy veo31 if both exist
         vp = next((p for p in flow_vids if "omni" in p.name.lower()), flow_vids[0])
         v_out = f"{tag}-flow-omni12.mp4" if "omni" in vp.name.lower() else f"{tag}-flow-veo31.mp4"
-        copy_if_changed(vp, media_dir / v_out)
-        wanted_media.add(v_out)
+        fs_vp = publish_precompute.ensure_mp4_faststart(vp, c_dir)
+        rec_c = c_index.get(v_out)
+        already_offloaded = (
+            skip_cold_copy
+            and isinstance(rec_c, dict)
+            and int(rec_c.get("size_bytes") or 0) == fs_vp.stat().st_size
+        )
+        if not already_offloaded:
+            copy_if_changed(fs_vp, media_dir / v_out)
+            wanted_media.add(v_out)
         poster_out = ""
-        pfile = ensure_poster(vp, c_dir / f"{tag}-flow-poster.jpg")
+        pfile = ensure_poster(vp, c_dir / f"{tag}-flow-poster.webp")
         if pfile:
-            poster_out = f"{tag}-flow-poster.jpg"
+            poster_out = f"{tag}-flow-poster{pfile.suffix.lower()}"
             copy_if_changed(pfile, media_dir / poster_out)
             wanted_media.add(poster_out)
         staged_vid = {
@@ -407,13 +428,17 @@ def stage_flow_media_for_item(
             "drive_url": str(meta_entry.get("video_drive_url") or ""),
         }
         if isinstance(cold_updates, dict):
-            cold_updates[v_out] = dict(staged_vid)
+            cold_updates[v_out] = {**staged_vid, "size_bytes": fs_vp.stat().st_size}
     elif cold_vid_key:
         rec = dict(c_index[cold_vid_key])
         poster_out = str(rec.get("poster") or "")
-        for pcand in (c_dir / poster_out if poster_out else Path(""), c_dir / f"{tag}-flow-poster.jpg", c_dir / f"{tag}-flow-poster.webp"):
+        for pcand in (
+            c_dir / f"{tag}-flow-poster.webp",
+            c_dir / poster_out if poster_out else Path(""),
+            c_dir / f"{tag}-flow-poster.jpg",
+        ):
             if str(pcand) and pcand.is_file():
-                poster_out = pcand.name
+                poster_out = f"{tag}-flow-poster{pcand.suffix.lower()}"
                 copy_if_changed(pcand, media_dir / poster_out)
                 wanted_media.add(poster_out)
                 break
@@ -450,11 +475,19 @@ def stage_midterm_bundle(
     meta_path = kit_dir / "midterm_synthesis.json"
     html_path = box_folder / "原型" / "00-半程18期横向筛选大表.html"
     if items is not None:
-        try:
-            import midterm_synthesis  # type: ignore
-            midterm_synthesis.build_matrix_html(items_override=items)
-        except Exception:
-            pass
+        m_items = [it for it in items if int(it.get("run_number") or 0) <= 18]
+        m_sig = publish_precompute.sha256_bytes(
+            publish_precompute.compact_json_bytes([(it.get("run_number"), it.get("topic"), it.get("summary")) for it in m_items])
+        )[:16]
+        sig_p = stage_dir / ".midterm_html.sig"
+        need_html = (not html_path.is_file()) or (not sig_p.is_file()) or (sig_p.read_text(encoding="utf-8", errors="ignore").strip() != m_sig)
+        if need_html:
+            try:
+                import midterm_synthesis  # type: ignore
+                midterm_synthesis.build_matrix_html(items_override=items)
+                sig_p.write_text(m_sig + "\n", encoding="utf-8")
+            except Exception:
+                pass
     if html_path.is_file():
         copy_if_changed(html_path, stage_dir / "midterm.html")
 
@@ -527,7 +560,7 @@ def stage_midterm_bundle(
         "infographic": info_meta,
         "updated_at": str(raw.get("updated_at") or ""),
     }
-    (stage_dir / "midterm.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    publish_precompute.write_bytes_if_changed(stage_dir / "midterm.json", publish_precompute.compact_json_bytes(payload), precompress=True)
     return payload
 
 

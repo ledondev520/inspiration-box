@@ -5,7 +5,8 @@ set -euo pipefail
 
 RCLONE_BIN="${RCLONE_BIN:-/opt/homebrew/bin/rclone}"
 REMOTE="${SBOX_DRIVE_NOTES_REMOTE:-gdrive:ai-workspace/surprise-box-notes}"
-DEST="~/ObsidianVault/00-每日惊喜盒"
+VAULT_ROOT="${ULTRA_VAULT_ROOT:-$HOME/ObsidianVault}"
+DEST="$VAULT_ROOT/00-每日惊喜盒"
 
 if [ ! -x "$RCLONE_BIN" ] || [ ! -d "$DEST" ]; then
   exit 0
@@ -13,7 +14,7 @@ fi
 
 # --update skips overwriting newer local files; heavy media stays on 30 TB Drive / web gallery
 "$RCLONE_BIN" copy "$REMOTE" "$DEST" \
-  --update \
+  --update --fast-list \
   --exclude "*.mp4" --exclude "*.mp3" --exclude "*.pptx" --exclude "*.pdf" \
   --transfers 4 --checkers 8 --log-level ERROR
 
@@ -39,8 +40,16 @@ PY
 fi
 
 # Bridge today's Mac AI-早报 (~33 KB) up to Drive so VPS fresh_radar can include your curated daily signals
-DAILY_BRIEF_DIR="~/ObsidianVault/01-素材库/AI早报"
+DAILY_BRIEF_DIR="$VAULT_ROOT/01-素材库/AI早报"
 LATEST_BRIEF="$(ls -1t "$DAILY_BRIEF_DIR"/*-AI-早报.md 2>/dev/null | head -n 1 || true)"
 if [ -n "$LATEST_BRIEF" ] && [ -f "$LATEST_BRIEF" ]; then
-  "$RCLONE_BIN" copyto "$LATEST_BRIEF" "$REMOTE/feeds/ai-daily-latest.md" --log-level ERROR || true
+  BRIEF_SIG_FILE="/tmp/box_ai_daily_brief.sig"
+  CUR_SIG="$(stat -f '%m:%z' "$LATEST_BRIEF" 2>/dev/null || stat -c '%Y:%s' "$LATEST_BRIEF" 2>/dev/null || echo '')"
+  CUR_SIG="${LATEST_BRIEF}|${CUR_SIG}"
+  PREV_SIG="$(cat "$BRIEF_SIG_FILE" 2>/dev/null || echo '')"
+  if [ "$CUR_SIG" != "$PREV_SIG" ]; then
+    if "$RCLONE_BIN" copyto "$LATEST_BRIEF" "$REMOTE/feeds/ai-daily-latest.md" --log-level ERROR; then
+      printf '%s\n' "$CUR_SIG" > "$BRIEF_SIG_FILE"
+    fi
+  fi
 fi
